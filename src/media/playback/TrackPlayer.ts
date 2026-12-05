@@ -93,6 +93,7 @@ export class TrackPlayer {
     let clipIndex = clipIndexAt(track, timelineUs);
     let clip = clipIndex >= 0 ? track.clips[clipIndex]! : undefined;
     if (clip && timelineUs >= clipEndUs(clip)) clip = undefined;
+    if (!clip || !track.visible) this.clearCurrent();
     if (!clip) {
       // Inside a gap: start with the next clip so playback picks it up when the clock reaches it.
       clipIndex = nextClipIndexAfter(track, timelineUs);
@@ -120,6 +121,11 @@ export class TrackPlayer {
     return this.primed.promise;
   }
 
+  private clearCurrent(): void {
+    this.current?.frame.close();
+    this.current = null;
+  }
+
   /** Stops all work for the previous generation and closes queued frames (keeps the current frame for display). */
   cancel(gen: number): void {
     this.gen = gen;
@@ -145,8 +151,9 @@ export class TrackPlayer {
       this.current = f;
       changed = true;
     }
-    if (this.current && now >= this.current.clipEndUs) {
-      this.current.frame.close();
+    const cur = this.current;
+    if (cur && (now >= cur.clipEndUs || now < cur.clip.timelineStartUs)) {
+      cur.frame.close();
       this.current = null;
       changed = true;
     }

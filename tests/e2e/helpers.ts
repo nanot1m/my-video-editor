@@ -54,6 +54,8 @@ export async function importFixture(page: Page, name: string): Promise<void> {
 export async function seekAndSettle(page: Page, timeUs: number): Promise<void> {
   await page.evaluate((t) => (window as unknown as { __app: import('../../src/app').App }).__app.seek(t), timeUs);
   await expect.poll(async () => (await snapshot(page)).playback, { timeout: 10_000 }).toMatch(/paused|ended/);
+  // The OffscreenCanvas commit reaches the screen on the next frame; give it one before screenshots.
+  await page.waitForTimeout(60);
 }
 
 export interface Frame {

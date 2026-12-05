@@ -13,8 +13,12 @@ export function createSourcesPanel(app: App): HTMLElement {
   const panel = el('div', { class: 'bin' }, [el('div', { class: 'bin-header' }, [el('span', { text: 'Media' }), el('span', { class: 'spacer' }), add]), list]);
   const thumbs = new Map<string, ImageBitmap | null>();
   let render = () => {};
+  let lastSources: unknown = null;
 
   app.subscribe((s) => {
+    // Metrics tick every 250 ms; rebuilding the list then would cancel an in-progress drag.
+    if (s.sources === lastSources) return;
+    lastSources = s.sources;
     render = () => list.replaceChildren(
       ...[...s.sources.values()].map((src) => {
         const canvas = el('canvas', { class: 'bin-thumb', width: '96', height: '54' });
@@ -28,11 +32,12 @@ export function createSourcesPanel(app: App): HTMLElement {
           });
         }
         const meta = src.status === 'ready' ? `${src.ref.width}×${src.ref.height} · ${formatTimecode(src.ref.durationUs)} · ${formatBytes(src.ref.size)}` : (src.message ?? src.status);
-        const item = el('div', { class: `bin-item ${src.status}`, draggable: src.status === 'ready', title: 'Drag onto a track, or double-click to add at the playhead' }, [
+        const item = el('div', { class: `bin-item ${src.status}`, title: 'Drag onto a track, or double-click to add at the playhead' }, [
           canvas,
           el('div', { class: 'bin-text' }, [el('div', { class: 'bin-name', text: src.ref.name }), el('div', { class: 'bin-meta', text: meta })]),
         ]);
         item.dataset.sourceId = src.ref.id;
+        item.draggable = src.status === 'ready';
         item.addEventListener('dragstart', (e) => {
           e.dataTransfer!.setData(SOURCE_MIME, src.ref.id);
           e.dataTransfer!.effectAllowed = 'copy';

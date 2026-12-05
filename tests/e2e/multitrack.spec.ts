@@ -45,6 +45,15 @@ test('two tracks composite with a picture-in-picture transform and export via re
   // Hiding the overlay track changes the frame; the base layer alone differs from the composite.
   expect(frameDiff(during, hidden)).toBeGreaterThan(0.01);
   expect(frameDiff(before, during)).toBeGreaterThan(0.005);
+  // Seeking back into the gap before the overlay must drop the overlay's last frame.
+  await seekAndSettle(page, 500_000);
+  expect(frameDiff(before, await captureFrame(page))).toBeLessThan(0.001);
+  // Past the base clip's end (6 s) only the small overlay remains, so the frame is mostly black.
+  await seekAndSettle(page, 2_000_000);
+  await seekAndSettle(page, 6_500_000);
+  const afterEnd = await captureFrame(page);
+  expect(afterEnd.mean).toBeLessThan(during.mean * 0.5);
+  expect(afterEnd.mean).toBeGreaterThan(1);
 
   // Playback across the overlay in-point.
   await seekAndSettle(page, 500_000);
@@ -122,4 +131,24 @@ test('clips move across tracks with overlap resolution and ripple delete', async
   expect(s.clips.filter((c) => c.track === 0).map((c) => c.timelineStartUs)).toEqual([2_000_000]);
   await page.keyboard.press('Meta+z');
   await expect.poll(async () => (await snapshot(page)).clips.length).toBe(3);
+});
+
+test('media bin items drag onto a track at the drop position', async ({ page }) => {
+  await page.goto('/');
+  await page.evaluate(() => (window as unknown as AppWin).__app.newProject());
+  await importFixture(page, 'short-baseline.mp4');
+  await page.evaluate(() => (window as unknown as AppWin).__app.addTrack());
+  const item = page.locator('#bin .bin-item').first();
+  await expect(item).toHaveAttribute('draggable', 'true');
+  const tl = page.locator('#timeline');
+  const box = (await tl.boundingBox())!;
+  // Top lane (track 1) sits just under the ruler; drop at ~2 s given the default fit zoom.
+  const dropX = box.x + 90 + (box.width - 90) * 0.4;
+  const dropY = box.y + 22 + 4 + 28;
+  await item.dragTo(tl, { targetPosition: { x: dropX - box.x, y: dropY - box.y } });
+  const s = await snapshot(page);
+  const onTop = s.clips.filter((c) => c.track === 1);
+  expect(onTop.length).toBe(1);
+  expect(onTop[0]!.timelineStartUs).toBeGreaterThan(1_000_000);
+  expect(onTop[0]!.timelineStartUs).toBeLessThan(4_000_000);
 });
