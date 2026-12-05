@@ -1,6 +1,6 @@
 # Local Video Editor
 
-Browser-only, local-first, non-destructive MP4 editor. Files are read in place through the File System Access API and decoded with WebCodecs; nothing is uploaded or copied. Designed for 1–10 GB H.264 files.
+Browser-only, local-first, non-destructive MP4 editor. Files are read in place through the File System Access API and decoded with WebCodecs; nothing is uploaded or copied. Designed for 1–10 GB H.264 files. Up to four video tracks composite onto a project canvas; clips can be positioned and scaled directly on the preview.
 
 ## Run
 
@@ -24,18 +24,18 @@ main thread                          media worker
 ──────────────────────────────       ─────────────────────────────────────────────
 ui/*           DOM + canvas          FileMediaReader   File.slice, LRU, coalescing, abort
 app.ts         state, history        Mp4Parser         MP4Box, moov-only reads → SampleIndex
-timeline/*     EDL ops (pure)        PlaybackEngine    seek/play state machine, bounded queues
-persistence/   IndexedDB (idb)       VideoDecoderSession  WebCodecs
-MediaClient    typed postMessage ──▶ Canvas2DRenderer  OffscreenCanvas
+timeline/*     tracks/EDL ops (pure) PlaybackEngine    conductor: clock, generation, compositing
+persistence/   IndexedDB (idb)       TrackPlayer ×N    per-track decoder + bounded frame queue
+MediaClient    typed postMessage ──▶ Compositor        layers → OffscreenCanvas with transforms
                                      IndexCache        OPFS (sync access handles)
-                                     Remux             stream-copy MP4 muxer
+                                     Remux / Transcode stream-copy or VideoEncoder → Mp4Writer
 ```
 
 - **Reader** (`src/media/reader`): chunk-aligned (1 MiB) reads over `Blob.slice`, in-flight dedupe, adjacent-chunk coalescing up to 8 MiB, byte-bounded LRU (96 MiB), concurrency limit of 4. Blob reads can't be cancelled, so aborts release the caller and let the read land in cache.
 - **Index** (`src/media/mp4`): MP4Box parses only the bytes it asks for; a trailing `moov` costs one head read and one tail read. Samples are stored in typed arrays (~36 bytes/sample), with a pts-sorted order array and keyframe table. Edit-list `media_time` is applied so pts starts at 0.
-- **Engine** (`src/media/playback/PlaybackEngine.ts`): one state machine for seek and playback. A seek decodes from the preceding keyframe and discards pre-roll; paused, the queue head is the exact frame. `play()` starts a monotonic clock over the same queue. Every seek bumps a generation counter; stale async work exits. Demand = decoded frames + decoder input queue < 8. Presentation runs on `requestAnimationFrame` in the worker; late frames are dropped, a stall >120 ms pauses the clock (buffering) and re-anchors on resume.
-- **Timeline** (`src/timeline`): contiguous clip list; split/trim/delete/range-delete ripple. Undo/redo is snapshot based. Mapping is shared with the worker so clip sequencing happens off the main thread.
-- **Export** (`src/media/export`): stream copy. In-points snap forward to the next keyframe, out-points extend to the end of the last GOP's dependency chain; every adjustment is returned as a warning. Output is written incrementally (ftyp, 64-bit mdat, then moov) via `FileSystemWritableFileStream`.
+- **Engine** (`src/media/playback`): `TrackPlayer` owns one decoder per track, decodes from the preceding keyframe, discards pre-roll, and keeps a bounded queue (decoded frames + decoder inputs < 8) of frames tagged with timeline time. `PlaybackEngine` primes all players at a seek time, then composites once every player has its frame; `play()` runs a shared monotonic clock and composites on `requestAnimationFrame` whenever a player's frame changed. A generation counter cancels stale work across players. A starving track pauses the clock (buffering) and resumes re-anchored.
+- **Timeline** (`src/timeline`): up to 4 tracks, gaps allowed, top track on top. Clips carry a `transform` in project pixels; the canvas has size and fps. Split, trim (bounded by neighbours), delete (gap) or ripple delete, move across tracks with overlap resolution and snapping, range delete across tracks. Canvas resize rescales placements. Undo/redo is snapshot based; drags are one undo step.
+- **Export** (`src/media/export`): the planner picks stream copy when the output is exactly one unscaled source at normal speed (in-points snap to keyframes, out-points extend to the GOP's dependency chain; each adjustment is a warning). Otherwise it re-encodes: each track gets its own `TrackPlayer`, frames are pulled sequentially at the project fps, composited into a project-size canvas and encoded with `VideoEncoder` (H.264, ~0.1 bit/pixel/frame). Both paths stream into `Mp4Writer` (ftyp, 64-bit mdat, moov at end).
 
 ## Verified behaviour (Chrome 158, Apple Silicon, software decode in headless)
 
@@ -46,19 +46,23 @@ MediaClient    typed postMessage ──▶ Canvas2DRenderer  OffscreenCanvas
 | 1080p real-world sample (High profile, B-frames, AAC) | frame-accurate seek, playback, export decodes cleanly in ffmpeg |
 | moov-at-end, baseline, B-frames, VFR | all index without reading the payload; presentation order is monotonic |
 | 60 synchronous seeks | only the last completes; decoded queue ≤ 16 |
+| Two tracks, picture-in-picture overlay | composites, plays at ≥20 fps in headless software decode, re-encodes to 1280x720 and re-imports |
 
-Test counts: 45 unit (Vitest), 15 browser (Playwright). Exported files are validated by re-parsing, byte-comparing samples with the source, re-importing in the app, and decoding with ffmpeg.
+Test counts: 50 unit (Vitest), 17 browser (Playwright). Exported files are validated by re-parsing, byte-comparing samples with the source, re-importing in the app, and decoding with ffmpeg.
 
 ## Keyboard
 
-Space play/pause · S split · ⌫ delete clip · ←/→ frame step · ⇧←/→ ±1 s · Home/End · ⌘Z/⇧⌘Z undo/redo · ⌘S save · ⌘O open · D diagnostics · +/− zoom · F fit · drag ruler to scrub · drag clip edge to trim · ⌘+wheel zoom.
+Space play/pause · S split (selected clip under playhead, else all) · ⌫ delete clip leaving a gap · ⇧⌫ ripple delete · T add track · ↑/↓ select track · ←/→ frame step · ⇧←/→ ±1 s · Home/End · ⌘Z/⇧⌘Z undo/redo · ⌘S save · ⌘O open · D diagnostics · +/− zoom · F fit.
+
+Mouse: drag the ruler to scrub, drag a clip to move it (across tracks, snaps to edges and playhead), drag a clip edge to trim, drag media from the bin or MP4 files onto a track. On the preview, click a clip to select it, drag to move, corner handles scale with aspect locked (Shift frees), edge handles scale freely. Track headers toggle visibility; the top header removes the track.
 
 ## Limitations
 
 - H.264 in unfragmented MP4 only. HEVC/AV1/fragmented MP4 are rejected with a clear error.
 - Video only: audio is neither played nor exported. The clock abstraction is ready for an audio-master implementation.
-- Export is stream copy at keyframe boundaries; it is not frame accurate and says so. No transcode fallback yet.
+- Stream-copy export cuts at keyframe boundaries and says so; composited or scaled timelines re-encode (slower, lossy). Re-encode output has no audio and uses fixed bitrate heuristics.
 - Files chosen via `<input type=file>` or dropped without `getAsFileSystemHandle` cannot be re-opened automatically; the project remembers them and asks for a relink.
 - The decoded-frame memory figure comes from `VideoFrame.allocationSize()`; GPU/browser-internal memory is not reported because no API exposes it.
 - Open-GOP streams (leading B-frames before an IDR) decode but may briefly show pre-roll at clip starts; export warns about them.
 - Chrome/Chromium only (File System Access API, OPFS sync handles, WebCodecs in workers).
+- Four simultaneous decoders at 1080p is the design target; hardware decoder slots vary by machine and software fallback drops frame rate.

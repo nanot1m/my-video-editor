@@ -44,6 +44,7 @@ export interface Metrics {
   framesDecoded: number;
   prerollDropped: number;
   hardwareAccelerated: 'unknown' | 'yes' | 'no';
+  tracks: number;
 }
 
 export type MainToWorker =
@@ -69,7 +70,7 @@ export type WorkerToMain =
   | { type: 'metrics'; metrics: Metrics }
   | { type: 'error'; code: MediaErrorCode; message: string }
   | { type: 'thumbnail'; requestId: number; bitmap: ImageBitmap | null }
-  | { type: 'export-plan'; requestId: number; warnings: string[]; estimatedBytes: number }
+  | { type: 'export-plan'; requestId: number; mode: 'copy' | 'transcode'; warnings: string[]; estimatedBytes: number }
   | { type: 'export-progress'; requestId: number; fraction: number; message: string }
   | { type: 'export-done'; requestId: number; bytes: number; warnings: string[] }
   | { type: 'export-error'; requestId: number; code: MediaErrorCode; message: string };

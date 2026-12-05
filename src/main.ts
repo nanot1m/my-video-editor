@@ -2,6 +2,7 @@ import { registerSW } from 'virtual:pwa-register';
 import { App } from './app';
 import { createDiagnostics } from './ui/diagnostics';
 import { createPreview } from './ui/preview';
+import { createSourcesPanel } from './ui/sources';
 import { createStatusBar } from './ui/statusbar';
 import { createTimeline } from './ui/timeline';
 import { createToolbar } from './ui/toolbar';
@@ -15,7 +16,10 @@ const toggleDiag = () => diagnostics.classList.toggle('hidden');
 const preview = createPreview(app);
 preview.append(diagnostics);
 const timeline = createTimeline(app);
-root.append(createToolbar(app), preview, createTransport(app), timeline, createStatusBar(app, toggleDiag));
+const middle = document.createElement('div');
+middle.className = 'middle';
+middle.append(createSourcesPanel(app), preview);
+root.append(createToolbar(app), middle, createTransport(app), timeline, createStatusBar(app, toggleDiag));
 
 document.addEventListener('keydown', (e) => {
   const target = e.target as HTMLElement;
@@ -38,13 +42,21 @@ document.addEventListener('keydown', (e) => {
     app.splitAtPlayhead();
   } else if (e.key === 'Delete' || e.key === 'Backspace') {
     e.preventDefault();
-    app.deleteSelected();
+    app.deleteSelected(e.shiftKey);
+  } else if (e.key === 't' || e.key === 'T') {
+    app.addTrack();
   } else if (e.key === 'ArrowLeft') {
     e.preventDefault();
     e.shiftKey ? app.seek(s.playheadUs - 1_000_000) : app.step(-1);
   } else if (e.key === 'ArrowRight') {
     e.preventDefault();
     e.shiftKey ? app.seek(s.playheadUs + 1_000_000) : app.step(1);
+  } else if (e.key === 'ArrowUp') {
+    e.preventDefault();
+    app.selectTrack(s.selectedTrack + 1);
+  } else if (e.key === 'ArrowDown') {
+    e.preventDefault();
+    app.selectTrack(s.selectedTrack - 1);
   } else if (e.key === 'Home') {
     app.seek(0);
   } else if (e.key === 'End') {

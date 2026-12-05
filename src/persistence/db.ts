@@ -1,5 +1,5 @@
 import { openDB, type DBSchema, type IDBPDatabase } from 'idb';
-import type { SourceRef, Timeline } from '../timeline/model';
+import { emptyTimeline, fitTransform, newId, type Clip, type SourceRef, type Timeline } from '../timeline/model';
 
 export interface ProjectRecord {
   id: string;
@@ -73,6 +73,34 @@ export async function getMeta(key: string): Promise<string | undefined> {
   return (await (await db()).get('meta', key))?.value;
 }
 
+/** Accepts the single-track `{ clips }` layout from early saves and fills in missing transforms. */
+export function normalizeTimeline(raw: unknown, sources: SourceRef[]): Timeline {
+  const r = raw as Partial<Timeline> & { clips?: Array<Partial<Clip>> };
+  const first = sources[0];
+  const base = emptyTimeline(first && first.width > 0 ? { width: first.width, height: first.height, fps: 30 } : undefined);
+  const canvas = r.canvas && r.canvas.width > 0 && r.canvas.height > 0 ? { width: r.canvas.width, height: r.canvas.height, fps: r.canvas.fps ?? 30 } : base.canvas;
+  const fix = (c: Partial<Clip>): Clip => {
+    const src = sources.find((s) => s.id === c.sourceId);
+    return {
+      id: c.id ?? newId(),
+      sourceId: c.sourceId ?? '',
+      timelineStartUs: c.timelineStartUs ?? 0,
+      sourceInUs: c.sourceInUs ?? 0,
+      sourceOutUs: c.sourceOutUs ?? 0,
+      playbackRate: c.playbackRate ?? 1,
+      transform: c.transform ?? fitTransform(src?.width ?? canvas.width, src?.height ?? canvas.height, canvas),
+    };
+  };
+  if (Array.isArray(r.tracks) && r.tracks.length > 0) {
+    return {
+      canvas,
+      tracks: r.tracks.map((t, i) => ({ id: t.id ?? newId(), name: t.name ?? `V${i + 1}`, visible: t.visible ?? true, clips: (t.clips ?? []).map(fix) })),
+    };
+  }
+  const clips = Array.isArray(r.clips) ? r.clips.map(fix) : [];
+  return { canvas, tracks: [{ ...base.tracks[0]!, clips }] };
+}
+
 export interface PortableProject {
   format: 'video-editor-project';
   version: 1;
@@ -90,5 +118,5 @@ export function fromPortable(json: unknown): PortableProject {
   if (!p || p.format !== 'video-editor-project' || p.version !== 1 || !p.timeline || !Array.isArray(p.sources)) {
     throw new Error('Not a valid project file');
   }
-  return p as PortableProject;
+  return { ...(p as PortableProject), timeline: normalizeTimeline(p.timeline, p.sources) };
 }

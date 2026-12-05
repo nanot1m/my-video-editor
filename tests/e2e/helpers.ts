@@ -6,7 +6,9 @@ export const FIXTURE_DIR = join(process.cwd(), 'fixtures');
 export interface Snapshot {
   playback: string;
   playheadUs: number;
-  clips: Array<{ id: string; timelineStartUs: number; sourceInUs: number; sourceOutUs: number }>;
+  clips: Array<{ id: string; timelineStartUs: number; sourceInUs: number; sourceOutUs: number; track: number }>;
+  tracks: number;
+  canvas: { width: number; height: number; fps: number };
   durationUs: number;
   notice: string | null;
   metrics: Record<string, number | string> | null;
@@ -17,13 +19,16 @@ export async function snapshot(page: Page): Promise<Snapshot> {
   return page.evaluate(() => {
     const app = (window as unknown as { __app: import('../../src/app').App }).__app;
     const s = app.state;
-    const clips = s.timeline.clips;
-    const last = clips[clips.length - 1];
+    const clips = s.timeline.tracks.flatMap((t, track) => t.clips.map((c) => ({ ...c, track })));
+    let durationUs = 0;
+    for (const c of clips) durationUs = Math.max(durationUs, c.timelineStartUs + Math.round((c.sourceOutUs - c.sourceInUs) / c.playbackRate));
     return {
       playback: s.playback,
       playheadUs: s.playheadUs,
-      clips: clips.map((c) => ({ id: c.id, timelineStartUs: c.timelineStartUs, sourceInUs: c.sourceInUs, sourceOutUs: c.sourceOutUs })),
-      durationUs: last ? last.timelineStartUs + Math.round((last.sourceOutUs - last.sourceInUs) / last.playbackRate) : 0,
+      clips: clips.map((c) => ({ id: c.id, timelineStartUs: c.timelineStartUs, sourceInUs: c.sourceInUs, sourceOutUs: c.sourceOutUs, track: c.track })),
+      tracks: s.timeline.tracks.length,
+      canvas: s.timeline.canvas,
+      durationUs,
       notice: s.notice,
       metrics: s.metrics as unknown as Record<string, number | string> | null,
       sources: [...s.sources.values()].map((x) => ({ id: x.ref.id, status: x.status, durationUs: x.ref.durationUs })),
@@ -60,7 +65,7 @@ export interface Frame {
 
 /** Luminance plane of the preview canvas. */
 export async function captureFrame(page: Page): Promise<Frame> {
-  const buf = await page.locator('.preview canvas').screenshot({ type: 'png' });
+  const buf = await page.locator('.preview canvas:not(.overlay)').screenshot({ type: 'png' });
   const { PNG } = await import('pngjs');
   const png = PNG.sync.read(buf);
   const lum = new Uint8Array(png.width * png.height);

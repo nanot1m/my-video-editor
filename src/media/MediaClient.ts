@@ -7,6 +7,12 @@ export interface OpenedSource {
   keyframePtsUs: Float64Array;
 }
 
+export interface ExportPlanInfo {
+  mode: 'copy' | 'transcode';
+  warnings: string[];
+  estimatedBytes: number;
+}
+
 export interface MediaClientEvents {
   status: (state: PlaybackState, timeUs: number) => void;
   time: (timeUs: number) => void;
@@ -20,7 +26,7 @@ export class MediaClient {
   private opens = new Map<string, PromiseWithResolvers<OpenedSource>>();
   private thumbs = new Map<number, PromiseWithResolvers<ImageBitmap | null>>();
   private exports = new Map<number, { resolve: (r: { bytes: number; warnings: string[] }) => void; reject: (e: unknown) => void; progress: (f: number, m: string) => void }>();
-  private plans = new Map<number, PromiseWithResolvers<{ warnings: string[]; estimatedBytes: number }>>();
+  private plans = new Map<number, PromiseWithResolvers<ExportPlanInfo>>();
   private nextRequest = 1;
   private listeners: { [K in keyof MediaClientEvents]: Set<MediaClientEvents[K]> } = {
     status: new Set(),
@@ -96,9 +102,9 @@ export class MediaClient {
     return p.promise;
   }
 
-  planExport(timeline: Timeline): Promise<{ warnings: string[]; estimatedBytes: number }> {
+  planExport(timeline: Timeline): Promise<ExportPlanInfo> {
     const requestId = this.nextRequest++;
-    const p = Promise.withResolvers<{ warnings: string[]; estimatedBytes: number }>();
+    const p = Promise.withResolvers<ExportPlanInfo>();
     this.plans.set(requestId, p);
     this.send({ type: 'export-plan', requestId, timeline });
     return p.promise;
@@ -151,7 +157,7 @@ export class MediaClient {
       case 'export-plan': {
         const p = this.plans.get(msg.requestId);
         this.plans.delete(msg.requestId);
-        p?.resolve({ warnings: msg.warnings, estimatedBytes: msg.estimatedBytes });
+        p?.resolve({ mode: msg.mode, warnings: msg.warnings, estimatedBytes: msg.estimatedBytes });
         break;
       }
       case 'export-progress':

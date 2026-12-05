@@ -1,15 +1,39 @@
 import { MediaClient, type OpenedSource } from './media/MediaClient';
 import type { Metrics, PlaybackState } from './media/worker/protocol';
 import { History } from './timeline/history';
-import { newId, timelineDurationUs, type SourceRef, type Timeline } from './timeline/model';
-import { appendClip, deleteClip, deleteRange, splitAt, trimClip, type TrimEdge } from './timeline/ops';
-import { clipIndexAt } from './timeline/mapping';
+import {
+  emptyTimeline,
+  findClip,
+  newId,
+  timelineDurationUs,
+  type CanvasSettings,
+  type SourceRef,
+  type Timeline,
+  type Transform,
+} from './timeline/model';
+import {
+  addClip,
+  addTrack,
+  deleteClip,
+  deleteRange,
+  moveClip,
+  removeTrack,
+  rippleDeleteClip,
+  setCanvas,
+  setTrackVisible,
+  setTransform,
+  splitAt,
+  trimClip,
+  type TrimEdge,
+} from './timeline/ops';
+import { activeClipsAt } from './timeline/mapping';
 import {
   fromPortable,
   getMeta,
   listProjects,
   loadHandle,
   loadProject,
+  normalizeTimeline,
   saveHandle,
   saveProject,
   setMeta,
@@ -37,6 +61,7 @@ export interface AppState {
   playheadUs: number;
   playback: PlaybackState;
   selectedClipId: string | null;
+  selectedTrack: number;
   metrics: Metrics | null;
   dirty: boolean;
   notice: string | null;
@@ -47,29 +72,31 @@ type Listener = (s: AppState) => void;
 
 export class App {
   readonly media = new MediaClient();
-  private history = new History<Timeline>({ clips: [] });
+  private history = new History<Timeline>(emptyTimeline());
   private listeners = new Set<Listener>();
   private saveTimer: ReturnType<typeof setTimeout> | null = null;
+  applyUpdate: (() => void) | null = null;
   state: AppState = {
     projectId: newId(),
     projectName: 'Untitled',
-    timeline: { clips: [] },
+    timeline: emptyTimeline(),
     sources: new Map(),
     playheadUs: 0,
     playback: 'idle',
     selectedClipId: null,
+    selectedTrack: 0,
     metrics: null,
     dirty: false,
     notice: null,
     updateReady: false,
   };
-  applyUpdate: (() => void) | null = null;
 
   constructor() {
     this.media.on('status', (state, timeUs) => this.update({ playback: state, playheadUs: timeUs }));
     this.media.on('time', (timeUs) => this.update({ playheadUs: timeUs }));
     this.media.on('metrics', (metrics) => this.update({ metrics }));
     this.media.on('error', (code, message) => this.notify(`${code}: ${message}`));
+    this.media.setTimeline(this.state.timeline);
   }
 
   subscribe(l: Listener): () => void {
@@ -92,18 +119,10 @@ export class App {
     this.update({ updateReady: true });
   }
 
-  async importFile(file: File, handle?: FileSystemFileHandle): Promise<string | null> {
+  /** Opens a file as a source. With `place`, also adds a clip; otherwise it only lands in the bin. */
+  async importFile(file: File, handle?: FileSystemFileHandle, place: { track: number; atUs?: number } | 'auto' | null = 'auto'): Promise<string | null> {
     const id = newId();
-    const ref: SourceRef = {
-      id,
-      name: file.name,
-      size: file.size,
-      lastModified: file.lastModified,
-      durationUs: 0,
-      width: 0,
-      height: 0,
-      codec: '',
-    };
+    const ref: SourceRef = { id, name: file.name, size: file.size, lastModified: file.lastModified, durationUs: 0, width: 0, height: 0, codec: '' };
     const sources = new Map(this.state.sources);
     const entry: LoadedSource = { ref, status: 'loading', file };
     if (handle) entry.handle = handle;
@@ -113,7 +132,10 @@ export class App {
       const opened = await this.media.open(id, file);
       this.applyOpened(id, opened);
       if (handle) void saveHandle(id, handle);
-      this.commit(appendClip(this.state.timeline, id, opened.info.durationUs));
+      if (place) {
+        const track = place === 'auto' ? this.state.selectedTrack : place.track;
+        this.addSourceToTrack(id, track, place === 'auto' ? undefined : place.atUs);
+      }
       this.notify(
         `${file.name}: ${opened.info.width}x${opened.info.height} ${opened.info.codec}, ${opened.info.nbSamples} frames, ` +
           `indexed in ${opened.info.parseMs.toFixed(0)} ms reading ${(opened.info.bytesReadForMetadata / 1024).toFixed(0)} KiB` +
@@ -127,6 +149,25 @@ export class App {
       this.update({ sources: s, notice: `Failed to open ${file.name}: ${msg}` });
       return null;
     }
+  }
+
+  /** Adds a clip for an already-open source. An empty project adopts the first source's size as its canvas. */
+  addSourceToTrack(sourceId: string, track: number, atUs?: number): void {
+    const src = this.state.sources.get(sourceId);
+    if (!src || src.status !== 'ready') return;
+    let t = this.state.timeline;
+    if (timelineDurationUs(t) === 0 && src.ref.width > 0) {
+      t = setCanvas(t, { width: src.ref.width, height: src.ref.height, fps: t.canvas.fps });
+    }
+    const trackIndex = Math.max(0, Math.min(t.tracks.length - 1, track));
+    const next = addClip(t, trackIndex, sourceId, src.ref.durationUs, { width: src.ref.width, height: src.ref.height }, atUs);
+    if (next === t) {
+      this.notify('No room on that track at this position');
+      return;
+    }
+    this.commit(next);
+    const added = next.tracks[trackIndex]!.clips.find((c) => !t.tracks[trackIndex]?.clips.some((o) => o.id === c.id));
+    this.update({ selectedClipId: added?.id ?? null, selectedTrack: trackIndex });
   }
 
   private applyOpened(id: string, opened: OpenedSource): void {
@@ -146,7 +187,7 @@ export class App {
     this.update({ sources });
   }
 
-  async openWithPicker(): Promise<void> {
+  async openWithPicker(place: 'auto' | null = 'auto'): Promise<void> {
     if (!('showOpenFilePicker' in window)) {
       this.notify('File System Access API is unavailable; use drag-and-drop or the file input.');
       return;
@@ -156,7 +197,7 @@ export class App {
         multiple: true,
         types: [{ description: 'MP4 video', accept: { 'video/mp4': ['.mp4', '.m4v'] } }],
       });
-      for (const h of handles) await this.importFile(await h.getFile(), h);
+      for (const h of handles) await this.importFile(await h.getFile(), h, place);
     } catch (e) {
       if ((e as DOMException).name !== 'AbortError') this.notify(String(e));
     }
@@ -200,11 +241,21 @@ export class App {
       const file = await handle.getFile();
       await this.relinkSource(sourceId, file, handle);
     } catch (e) {
-      const sources = new Map(this.state.sources);
-      const prev = sources.get(sourceId);
-      if (prev) sources.set(sourceId, { ...prev, status: 'missing', message: (e as Error).message });
-      this.update({ sources });
+      this.setSourceStatus(sourceId, 'missing', (e as Error).message);
     }
+  }
+
+  removeSource(sourceId: string): void {
+    const inUse = this.state.timeline.tracks.some((t) => t.clips.some((c) => c.sourceId === sourceId));
+    if (inUse) {
+      this.notify('Source is used by a clip; delete those clips first.');
+      return;
+    }
+    const sources = new Map(this.state.sources);
+    sources.delete(sourceId);
+    this.media.close(sourceId);
+    this.update({ sources, dirty: true });
+    this.scheduleSave();
   }
 
   private commit(t: Timeline): void {
@@ -215,42 +266,95 @@ export class App {
 
   private applyTimeline(t: Timeline): void {
     const dur = timelineDurationUs(t);
-    const selected = this.state.selectedClipId && t.clips.some((c) => c.id === this.state.selectedClipId) ? this.state.selectedClipId : null;
-    this.update({ timeline: t, dirty: true, selectedClipId: selected, playheadUs: Math.min(this.state.playheadUs, dur) });
+    const selected = this.state.selectedClipId && findClip(t, this.state.selectedClipId) ? this.state.selectedClipId : null;
+    this.update({
+      timeline: t,
+      dirty: true,
+      selectedClipId: selected,
+      selectedTrack: Math.min(this.state.selectedTrack, t.tracks.length - 1),
+      playheadUs: Math.min(this.state.playheadUs, dur),
+    });
     this.media.setTimeline(t);
     this.scheduleSave();
   }
 
   splitAtPlayhead(): void {
-    const t = splitAt(this.state.timeline, this.state.playheadUs);
+    const sel = this.state.selectedClipId;
+    const under = sel ? activeClipsAt(this.state.timeline, this.state.playheadUs).some((a) => a.clip.id === sel) : false;
+    const t = splitAt(this.state.timeline, this.state.playheadUs, under ? sel! : undefined);
     if (t === this.state.timeline) return;
     this.commit(t);
-    const i = clipIndexAt(t, this.state.playheadUs);
-    this.update({ selectedClipId: t.clips[i]?.id ?? null });
   }
 
-  deleteSelected(): void {
+  deleteSelected(ripple = false): void {
     if (!this.state.selectedClipId) return;
-    this.commit(deleteClip(this.state.timeline, this.state.selectedClipId));
+    const op = ripple ? rippleDeleteClip : deleteClip;
+    this.commit(op(this.state.timeline, this.state.selectedClipId));
   }
 
   deleteRange(startUs: number, endUs: number): void {
     this.commit(deleteRange(this.state.timeline, startUs, endUs));
   }
 
-  /** Live trim during a drag: replaces the current state without an undo step. */
-  trimPreview(clipId: string, edge: TrimEdge, newTimelineUs: number): void {
-    const clip = this.state.timeline.clips.find((c) => c.id === clipId);
-    const src = clip && this.state.sources.get(clip.sourceId);
-    if (!clip || !src) return;
-    const t = trimClip(this.state.timeline, clipId, edge, newTimelineUs, src.ref.durationUs);
+  addTrack(): void {
+    const t = addTrack(this.state.timeline);
+    if (t === this.state.timeline) {
+      this.notify('Maximum of 4 tracks');
+      return;
+    }
+    this.commit(t);
+    this.update({ selectedTrack: t.tracks.length - 1 });
+  }
+
+  removeTrack(index: number): void {
+    const track = this.state.timeline.tracks[index];
+    if (!track) return;
+    if (track.clips.length && !confirm(`Remove track ${track.name} and its ${track.clips.length} clip(s)?`)) return;
+    this.commit(removeTrack(this.state.timeline, index));
+  }
+
+  toggleTrackVisible(index: number): void {
+    const track = this.state.timeline.tracks[index];
+    if (track) this.commit(setTrackVisible(this.state.timeline, index, !track.visible));
+  }
+
+  selectTrack(index: number): void {
+    this.update({ selectedTrack: Math.max(0, Math.min(this.state.timeline.tracks.length - 1, index)) });
+  }
+
+  setCanvasSettings(c: CanvasSettings): void {
+    this.commit(setCanvas(this.state.timeline, c));
+  }
+
+  /** Begins a continuous edit (trim, move, transform): one undo step for the whole drag. */
+  beginGesture(): void {
+    this.history.push(this.state.timeline);
+  }
+
+  /** Live update during a gesture without creating an undo step. */
+  private preview(t: Timeline): void {
     if (t === this.state.timeline) return;
     this.history.replace(t);
     this.applyTimeline(t);
   }
 
-  beginTrim(): void {
-    this.history.push(this.state.timeline);
+  trimPreview(clipId: string, edge: TrimEdge, newTimelineUs: number): void {
+    const f = findClip(this.state.timeline, clipId);
+    const src = f && this.state.sources.get(f.clip.sourceId);
+    if (!f || !src) return;
+    this.preview(trimClip(this.state.timeline, clipId, edge, newTimelineUs, src.ref.durationUs));
+  }
+
+  movePreview(clipId: string, toTrack: number, newStartUs: number): void {
+    this.preview(moveClip(this.state.timeline, clipId, toTrack, newStartUs));
+  }
+
+  transformPreview(clipId: string, transform: Transform): void {
+    this.preview(setTransform(this.state.timeline, clipId, transform));
+  }
+
+  setClipTransform(clipId: string, transform: Transform): void {
+    this.commit(setTransform(this.state.timeline, clipId, transform));
   }
 
   undo(): void {
@@ -270,7 +374,8 @@ export class App {
   }
 
   selectClip(id: string | null): void {
-    this.update({ selectedClipId: id });
+    const f = id ? findClip(this.state.timeline, id) : null;
+    this.update({ selectedClipId: f ? id : null, selectedTrack: f ? f.trackIndex : this.state.selectedTrack });
   }
 
   seek(timeUs: number): void {
@@ -330,19 +435,21 @@ export class App {
 
   async loadRecord(rec: ProjectRecord): Promise<void> {
     for (const id of this.state.sources.keys()) this.media.close(id);
+    const timeline = normalizeTimeline(rec.timeline, rec.sources);
     const sources = new Map<string, LoadedSource>();
     for (const ref of rec.sources) sources.set(ref.id, { ref, status: 'needs-permission' });
-    this.history.reset(rec.timeline);
+    this.history.reset(timeline);
     this.update({
       projectId: rec.id,
       projectName: rec.name,
-      timeline: rec.timeline,
+      timeline,
       sources,
       playheadUs: rec.playheadUs,
       selectedClipId: null,
+      selectedTrack: 0,
       dirty: false,
     });
-    this.media.setTimeline(rec.timeline);
+    this.media.setTimeline(timeline);
     await setMeta('lastProject', rec.id);
     for (const ref of rec.sources) {
       const handle = await loadHandle(ref.id);
@@ -372,17 +479,19 @@ export class App {
 
   newProject(): void {
     for (const id of this.state.sources.keys()) this.media.close(id);
-    this.history.reset({ clips: [] });
+    const timeline = emptyTimeline();
+    this.history.reset(timeline);
     this.update({
       projectId: newId(),
       projectName: 'Untitled',
-      timeline: { clips: [] },
+      timeline,
       sources: new Map(),
       playheadUs: 0,
       selectedClipId: null,
+      selectedTrack: 0,
       dirty: false,
     });
-    this.media.setTimeline({ clips: [] });
+    this.media.setTimeline(timeline);
   }
 
   rename(name: string): void {
@@ -400,9 +509,5 @@ export class App {
     await saveProject(rec);
     await this.loadRecord(rec);
     this.notify('Project imported. Relink each source file to continue.');
-  }
-
-  sourcesNeedingAttention(): LoadedSource[] {
-    return [...this.state.sources.values()].filter((s) => s.status !== 'ready' && s.status !== 'loading');
   }
 }

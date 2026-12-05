@@ -1,4 +1,5 @@
 import type { App } from '../app';
+import { CANVAS_PRESETS, timelineDurationUs } from '../timeline/model';
 import { button, el } from './dom';
 
 export function createToolbar(app: App): HTMLElement {
@@ -8,10 +9,10 @@ export function createToolbar(app: App): HTMLElement {
   const undo = button('Undo', () => app.undo(), { title: 'Undo (⌘Z)' });
   const redo = button('Redo', () => app.redo(), { title: 'Redo (⇧⌘Z)' });
   const split = button('Split', () => app.splitAtPlayhead(), { title: 'Split at playhead (S)' });
-  const del = button('Delete', () => app.deleteSelected(), { title: 'Delete selected clip (⌫)' });
+  const del = button('Delete', () => app.deleteSelected(false), { title: 'Delete selected clip, leave a gap (⌫). Shift+⌫ ripples.' });
   const save = button('Save', () => void app.save(), { title: 'Save project (⌘S)' });
-  const exportBtn = button('Export', () => void exportVideo(app), { title: 'Export stream-copy MP4' });
-
+  const exportBtn = button('Export', () => void exportVideo(app), { title: 'Export MP4' });
+  const canvasBtn = button('Canvas', () => toggleCanvasMenu(app, canvasBtn), { title: 'Project canvas size and frame rate', id: 'canvas-button' });
   const projectsBtn = button('Projects ▾', () => void toggleProjectsMenu(app, projectsBtn));
   const fileInput = document.getElementById('file-input') as HTMLInputElement;
   const projectInput = document.getElementById('project-input') as HTMLInputElement;
@@ -20,16 +21,13 @@ export function createToolbar(app: App): HTMLElement {
     if (f) await app.importProjectJson(await f.text()).catch((e) => app.notify(String(e)));
     projectInput.value = '';
   });
-
-  const open = button('Open', () => {
-    if ('showOpenFilePicker' in window) void app.openWithPicker();
-    else fileInput.click();
-  }, { title: 'Open MP4 (⌘O)' });
+  const open = button('Open', () => ('showOpenFilePicker' in window ? void app.openWithPicker() : fileInput.click()), { title: 'Open MP4 and add to the selected track (⌘O)' });
 
   const bar = el('div', { class: 'toolbar' }, [
     open,
     projectsBtn,
     save,
+    canvasBtn,
     el('span', { class: 'spacer' }),
     name,
     el('span', { class: 'spacer' }),
@@ -44,18 +42,69 @@ export function createToolbar(app: App): HTMLElement {
     if (document.activeElement !== name) name.value = s.projectName;
     undo.disabled = !app.canUndo;
     redo.disabled = !app.canRedo;
-    split.disabled = s.timeline.clips.length === 0;
+    const empty = timelineDurationUs(s.timeline) === 0;
+    split.disabled = empty;
     del.disabled = !s.selectedClipId;
-    exportBtn.disabled = s.timeline.clips.length === 0;
+    exportBtn.disabled = empty;
     save.textContent = s.dirty ? 'Save •' : 'Save';
+    canvasBtn.textContent = `${s.timeline.canvas.width}×${s.timeline.canvas.height} @ ${s.timeline.canvas.fps} ▾`;
   });
   return bar;
 }
 
+function closeMenus(): void {
+  document.querySelectorAll('.menu').forEach((m) => m.remove());
+}
+
+function openMenu(anchor: HTMLElement, menu: HTMLElement): void {
+  closeMenus();
+  const r = anchor.getBoundingClientRect();
+  menu.style.left = `${r.left}px`;
+  menu.style.top = `${r.bottom + 4}px`;
+  document.body.append(menu);
+  const close = (ev: MouseEvent) => {
+    if (!menu.contains(ev.target as Node) || (ev.target as HTMLElement).tagName === 'BUTTON') {
+      menu.remove();
+      document.removeEventListener('mousedown', close, true);
+    }
+  };
+  setTimeout(() => document.addEventListener('mousedown', close, true));
+}
+
+function toggleCanvasMenu(app: App, anchor: HTMLElement): void {
+  if (document.querySelector('.menu')) {
+    closeMenus();
+    return;
+  }
+  const c = app.state.timeline.canvas;
+  const menu = el('div', { class: 'menu', id: 'canvas-menu' });
+  menu.append(el('div', { class: 'muted', text: 'Canvas size' }));
+  for (const p of CANVAS_PRESETS) {
+    const b = el('button', { text: `${p.label}${p.width === c.width && p.height === c.height ? ' ✓' : ''}` });
+    b.addEventListener('click', () => app.setCanvasSettings({ ...c, width: p.width, height: p.height }));
+    menu.append(b);
+  }
+  const custom = el('button', { text: 'Custom…' });
+  custom.addEventListener('click', () => {
+    const v = prompt('Canvas size (width×height)', `${c.width}x${c.height}`);
+    const m = v && /^\s*(\d+)\s*[x×]\s*(\d+)\s*$/i.exec(v);
+    if (!m) return;
+    const w = Math.max(16, Math.min(7680, Number(m[1]) & ~1));
+    const h = Math.max(16, Math.min(4320, Number(m[2]) & ~1));
+    app.setCanvasSettings({ ...c, width: w, height: h });
+  });
+  menu.append(custom, el('div', { class: 'muted', text: 'Frame rate' }));
+  for (const fps of [24, 25, 30, 50, 60]) {
+    const b = el('button', { text: `${fps} fps${fps === c.fps ? ' ✓' : ''}` });
+    b.addEventListener('click', () => app.setCanvasSettings({ ...c, fps }));
+    menu.append(b);
+  }
+  openMenu(anchor, menu);
+}
+
 async function toggleProjectsMenu(app: App, anchor: HTMLElement): Promise<void> {
-  const existing = document.querySelector('.menu');
-  if (existing) {
-    existing.remove();
+  if (document.querySelector('.menu')) {
+    closeMenus();
     return;
   }
   const projects = await app.listProjects();
@@ -85,17 +134,7 @@ async function toggleProjectsMenu(app: App, anchor: HTMLElement): Promise<void> 
     b.addEventListener('click', () => void app.openProject(p.id));
     menu.append(b);
   }
-  const r = anchor.getBoundingClientRect();
-  menu.style.left = `${r.left}px`;
-  menu.style.top = `${r.bottom + 4}px`;
-  document.body.append(menu);
-  const close = (ev: MouseEvent) => {
-    if (!menu.contains(ev.target as Node) || (ev.target as HTMLElement).tagName === 'BUTTON') {
-      menu.remove();
-      document.removeEventListener('mousedown', close, true);
-    }
-  };
-  setTimeout(() => document.addEventListener('mousedown', close, true));
+  openMenu(anchor, menu);
 }
 
 async function exportVideo(app: App): Promise<void> {
@@ -103,15 +142,16 @@ async function exportVideo(app: App): Promise<void> {
     alert('Export needs the File System Access API (Chrome).');
     return;
   }
-  let plan: { warnings: string[]; estimatedBytes: number };
+  let plan: Awaited<ReturnType<App['media']['planExport']>>;
   try {
     plan = await app.media.planExport(app.state.timeline);
   } catch (e) {
-    alert(`Cannot export this timeline with stream copy:\n\n${(e as Error).message}`);
+    alert(`Cannot export this timeline:\n\n${(e as Error).message}`);
     return;
   }
   const mib = (plan.estimatedBytes / 1048576).toFixed(1);
-  const summary = `Stream-copy export, about ${mib} MiB.` + (plan.warnings.length ? `\n\n${plan.warnings.join('\n')}` : '');
+  const head = plan.mode === 'copy' ? `Stream copy (exact source bytes, no re-encode), about ${mib} MiB.` : `Re-encode (composited), roughly ${mib} MiB.`;
+  const summary = head + (plan.warnings.length ? `\n\n${plan.warnings.join('\n')}` : '');
   if (!confirm(`${summary}\n\nContinue?`)) return;
   try {
     const handle = await window.showSaveFilePicker({

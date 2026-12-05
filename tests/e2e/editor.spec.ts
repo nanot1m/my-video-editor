@@ -105,7 +105,7 @@ test('split, delete and trim edit metadata only and play across the boundary', a
   const before = await captureFrame(page);
 
   await page.evaluate((id) => (window as unknown as { __app: import('../../src/app').App }).__app.selectClip(id), s.clips[1]!.id);
-  await page.keyboard.press('Delete');
+  await page.keyboard.press('Shift+Delete');
   s = await snapshot(page);
   expect(s.clips.length).toBe(2);
   expect(s.durationUs).toBe(full - 2_000_000);
@@ -139,12 +139,13 @@ test('split, delete and trim edit metadata only and play across the boundary', a
   // Trim via the public API path used by the timeline drag.
   await page.evaluate((id) => {
     const app = (window as unknown as { __app: import('../../src/app').App }).__app;
-    app.beginTrim();
+    app.beginGesture();
     app.trimPreview(id, 'out', 1_000_000);
   }, s.clips[0]!.id);
   s = await snapshot(page);
   expect(s.clips[0]!.sourceOutUs).toBe(1_000_000);
-  expect(s.clips[1]!.timelineStartUs).toBe(1_000_000);
+  // Trimming no longer ripples: the second clip keeps its position and a gap opens.
+  expect(s.clips[1]!.timelineStartUs).toBe(2_000_000);
 });
 
 test('project persists across reload and reports sources needing relink', async ({ page }) => {
@@ -164,7 +165,7 @@ test('project persists across reload and reports sources needing relink', async 
   const json = await page.evaluate(() => (window as unknown as { __app: import('../../src/app').App }).__app.exportProjectJson());
   const parsed = JSON.parse(json);
   expect(parsed.format).toBe('video-editor-project');
-  expect(parsed.timeline.clips.length).toBe(2);
+  expect(parsed.timeline.tracks[0].clips.length).toBe(2);
   expect(JSON.stringify(parsed)).not.toMatch(/handle/);
 });
 

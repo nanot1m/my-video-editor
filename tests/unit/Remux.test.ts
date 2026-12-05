@@ -5,34 +5,30 @@ import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { FileMediaReader } from '../../src/media/reader/FileMediaReader';
 import { parseMp4 } from '../../src/media/mp4/Mp4Parser';
-import { exportTimeline, planClip } from '../../src/media/export/Remux';
+import { planClip, planCopy } from '../../src/media/export/Remux';
+import { exportTimeline, planExport } from '../../src/media/export/index';
 import type { OpenSource } from '../../src/media/playback/PlaybackEngine';
-import { appendClip, deleteRange, splitAt } from '../../src/timeline/ops';
+import { addClip, deleteRange, splitAt } from '../../src/timeline/ops';
+import { emptyTimeline } from '../../src/timeline/model';
 import { fixtureBlob, hasFixture } from './helpers';
 
 /** In-memory stand-in for FileSystemFileHandle + FileSystemWritableFileStream. */
 function memoryHandle() {
-  let data = new Uint8Array(0);
-  const ensure = (n: number) => {
-    if (n <= data.length) return;
-    const next = new Uint8Array(Math.max(n, data.length * 2));
-    next.set(data);
-    data = next;
-  };
+  let data = new Uint8Array(1 << 20);
   let length = 0;
   let cursor = 0;
   const handle = {
     createWritable: async () => ({
       write: async (chunk: Uint8Array | { type: 'write'; position: number; data: Uint8Array }) => {
-        if (chunk instanceof Uint8Array) {
-          ensure(cursor + chunk.length);
-          data.set(chunk, cursor);
-          cursor += chunk.length;
-        } else {
-          ensure(chunk.position + chunk.data.length);
-          data.set(chunk.data, chunk.position);
-          cursor = chunk.position + chunk.data.length;
+        const pos = chunk instanceof Uint8Array ? cursor : chunk.position;
+        const bytes = chunk instanceof Uint8Array ? chunk : chunk.data;
+        if (pos + bytes.length > data.length) {
+          const next = new Uint8Array(Math.max(pos + bytes.length, data.length * 2));
+          next.set(data);
+          data = next;
         }
+        data.set(bytes, pos);
+        cursor = pos + bytes.length;
         length = Math.max(length, cursor);
       },
       close: async () => {},
@@ -46,6 +42,12 @@ async function openSource(name: string): Promise<OpenSource> {
   const blob = await fixtureBlob(name);
   const reader = new FileMediaReader(blob);
   return { id: name, reader, parsed: await parseMp4(reader), size: blob.size };
+}
+
+/** Single-track timeline whose canvas matches the source so stream copy is eligible. */
+function fullTimeline(src: OpenSource) {
+  const c = src.parsed.codec;
+  return addClip(emptyTimeline({ width: c.codedWidth, height: c.codedHeight, fps: 30 }), 0, src.id, src.parsed.durationUs, { width: c.codedWidth, height: c.codedHeight });
 }
 
 const ffmpeg = ['/opt/homebrew/bin/ffmpeg', '/usr/local/bin/ffmpeg', '/Applications/OpenScreen Studio.app/Contents/MacOS/ffmpeg'].find((p) => existsSync(p));
@@ -66,11 +68,11 @@ describe('stream-copy export', () => {
     // Keyframes every 30 frames at 30 fps: cut from the 2nd keyframe to the 4th.
     const k1 = kf.ptsUs(kf.data.keyframes[1]!);
     const k3 = kf.ptsUs(kf.data.keyframes[3]!);
-    let t = appendClip({ clips: [] }, src.id, src.parsed.durationUs);
+    let t = fullTimeline(src);
     t = deleteRange(t, 0, k1);
     t = deleteRange(t, k3 - k1, 10_000_000);
     const warnings: string[] = [];
-    const plan = planClip(t.clips[0]!, src, warnings);
+    const plan = planClip(t.tracks[0]!.clips[0]!, src, warnings);
     expect(warnings.filter((w) => !/Audio/.test(w))).toEqual([]);
     expect(kf.isKeyframe(plan.start)).toBe(true);
     expect(plan.end - plan.start + 1).toBe(60);
@@ -105,10 +107,10 @@ describe('stream-copy export', () => {
 
   it.skipIf(!hasFixture('short-bframes.mp4'))('reports snapped in-points and extended out-points instead of claiming frame accuracy', async () => {
     const src = await openSource('short-bframes.mp4');
-    let t = appendClip({ clips: [] }, src.id, src.parsed.durationUs);
+    let t = fullTimeline(src);
     t = splitAt(t, 1_234_567);
     t = splitAt(t, 3_210_000);
-    t = { clips: [t.clips[1]!] };
+    t = deleteRange(deleteRange(t, 3_210_000, 1e12), 0, 1_234_567);
     const { handle, bytes } = memoryHandle();
     const result = await exportTimeline(handle, t, () => src, () => {});
     expect(result.warnings.some((w) => /in-point moved forward/.test(w))).toBe(true);
@@ -123,7 +125,7 @@ describe('stream-copy export', () => {
     const src = await openSource('short-baseline.mp4');
     const kf = src.parsed.index;
     const k = (n: number) => kf.ptsUs(kf.data.keyframes[n]!);
-    let t = appendClip({ clips: [] }, src.id, src.parsed.durationUs);
+    let t = fullTimeline(src);
     t = deleteRange(t, k(2), k(6));
     t = deleteRange(t, 0, k(1));
     const { handle, bytes } = memoryHandle();
@@ -142,7 +144,7 @@ describe('stream-copy export', () => {
 
   it.skipIf(!hasFixture('real-1080p.mp4'))('exports a cut of real-world media that ffmpeg decodes cleanly', async () => {
     const src = await openSource('real-1080p.mp4');
-    let t = appendClip({ clips: [] }, src.id, src.parsed.durationUs);
+    let t = fullTimeline(src);
     t = deleteRange(t, 0, 5_000_000);
     t = deleteRange(t, 4_000_000, 60_000_000);
     const { handle, bytes } = memoryHandle();
@@ -163,16 +165,19 @@ describe('stream-copy export', () => {
 });
 
 describe('export planning', () => {
-  it.skipIf(!hasFixture('real-1080p.mp4') || !hasFixture('short-bframes.mp4'))('rejects mixed codec configurations with an actionable message', async () => {
-    const { planExport } = await import('../../src/media/export/Remux');
+  it.skipIf(!hasFixture('real-1080p.mp4') || !hasFixture('short-bframes.mp4'))('falls back to re-encoding when stream copy is impossible', async () => {
     const a = await openSource('real-1080p.mp4');
     const b = await openSource('short-bframes.mp4');
-    let t = appendClip({ clips: [] }, a.id, a.parsed.durationUs);
-    t = appendClip(t, b.id, b.parsed.durationUs);
-    expect(() => planExport(t, (id) => (id === a.id ? a : b))).toThrow(/mixes avc1\.640028 1920x1080 and avc1\.64001e 640x360/);
-    expect(() => planExport(t, () => undefined)).toThrow(/not open/);
-    const single = planExport({ clips: [t.clips[0]!] }, () => a);
+    const get = (id: string) => (id === a.id ? a : id === b.id ? b : undefined);
+    let t = fullTimeline(a);
+    t = addClip(t, 0, b.id, b.parsed.durationUs, { width: 640, height: 360 });
+    expect(() => planCopy(t, get)).toThrow(/mixes avc1/);
+    expect(() => planCopy(fullTimeline(a), () => undefined)).toThrow(/not open/);
+    const single = planCopy(fullTimeline(a), get);
+    expect(single.plan.mode).toBe('copy');
     expect(single.plan.estimatedBytes).toBeGreaterThan(10_000_000);
     expect(single.plan.warnings).toEqual(['Audio tracks were not exported.']);
+    // Node has no VideoEncoder, so planExport must surface the transcode path's unavailability clearly.
+    await expect(planExport(t, get)).rejects.toThrow(/VideoEncoder is not available/);
   });
 });

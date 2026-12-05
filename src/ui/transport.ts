@@ -16,10 +16,11 @@ export function createTransport(app: App): HTMLElement {
   app.subscribe((s) => {
     const playing = s.playback === 'playing' || s.playback === 'buffering';
     play.textContent = playing ? '❚❚' : '▶';
-    tc.textContent = formatTimecode(s.playheadUs);
-    dur.textContent = `/ ${formatTimecode(timelineDurationUs(s.timeline))}`;
+    const fps = s.timeline.canvas.fps;
+    tc.textContent = formatTimecode(s.playheadUs, fps);
+    dur.textContent = `/ ${formatTimecode(timelineDurationUs(s.timeline), fps)}`;
     state.textContent = s.playback;
-    const disabled = s.timeline.clips.length === 0;
+    const disabled = timelineDurationUs(s.timeline) === 0;
     for (const b of [play, prev, back, fwd, end]) b.disabled = disabled;
   });
   return bar;

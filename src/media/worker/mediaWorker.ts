@@ -3,10 +3,9 @@ import { MediaError } from '../../util/errors';
 import { FileMediaReader } from '../reader/FileMediaReader';
 import { parseMp4, type ParsedMp4 } from '../mp4/Mp4Parser';
 import { PlaybackEngine, type OpenSource } from '../playback/PlaybackEngine';
-import { Canvas2DRenderer } from '../render/FrameRenderer';
 import { VideoDecoderSession, decoderConfigFrom } from '../codec/VideoDecoderSession';
 import { loadCachedIndex, storeIndex, clearIndexCache, type SourceSignature } from '../../cache/IndexCache';
-import { exportTimeline, planExport } from '../export/Remux';
+import { exportTimeline, planExport } from '../export/index';
 import type { MainToWorker, SourceInfo, WorkerToMain } from './protocol';
 
 const ctx = self as unknown as DedicatedWorkerGlobalScope;
@@ -105,7 +104,7 @@ ctx.onmessage = (ev: MessageEvent<MainToWorker>) => {
       engine.removeSource(msg.id);
       break;
     case 'canvas':
-      engine.setRenderer(new Canvas2DRenderer(msg.canvas));
+      engine.setCanvas(msg.canvas);
       startMetrics();
       break;
     case 'resize':
@@ -132,13 +131,13 @@ ctx.onmessage = (ev: MessageEvent<MainToWorker>) => {
       );
       break;
     case 'export-plan':
-      try {
-        const { plan } = planExport(msg.timeline, (id) => engine.getSource(id));
-        post({ type: 'export-plan', requestId: msg.requestId, warnings: plan.warnings, estimatedBytes: plan.estimatedBytes });
-      } catch (e: unknown) {
-        const err = e instanceof MediaError ? e : new MediaError('export-unsupported', e instanceof Error ? e.message : String(e), e);
-        post({ type: 'export-error', requestId: msg.requestId, code: err.code, message: err.message });
-      }
+      planExport(msg.timeline, (id) => engine.getSource(id)).then(
+        (plan) => post({ type: 'export-plan', requestId: msg.requestId, mode: plan.mode, warnings: plan.warnings, estimatedBytes: plan.estimatedBytes }),
+        (e: unknown) => {
+          const err = e instanceof MediaError ? e : new MediaError('export-unsupported', e instanceof Error ? e.message : String(e), e);
+          post({ type: 'export-error', requestId: msg.requestId, code: err.code, message: err.message });
+        },
+      );
       break;
     case 'export':
       exportTimeline(

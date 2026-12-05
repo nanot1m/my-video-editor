@@ -14,7 +14,7 @@
 }
 * { box-sizing: border-box; }
 html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text); overflow: hidden; }
-#app { display: grid; grid-template-rows: auto 1fr auto auto auto; height: 100vh; }
+#app { display: grid; grid-template-rows: auto 1fr auto auto auto; height: 100vh; min-height: 0; }
 .toolbar, .transport, .statusbar { display: flex; align-items: center; gap: 6px; padding: 6px 10px; background: var(--panel); border-bottom: 1px solid var(--border); }
 .toolbar, .transport { height: 38px; white-space: nowrap; }
 .statusbar { border-top: 1px solid var(--border); border-bottom: none; color: var(--muted); font-variant-numeric: tabular-nums; flex-wrap: nowrap; height: 34px; white-space: nowrap; overflow: hidden; }
@@ -54,3 +54,18 @@ button.primary { background: var(--accent); border-color: var(--accent); color: 
 .menu button:hover { background: #30384a; }
 .menu .muted { color: var(--muted); font-size: 11px; padding: 4px 10px; }
 kbd { background: #262b36; border: 1px solid var(--border); border-radius: 3px; padding: 0 4px; font-family: ui-monospace, Menlo, monospace; font-size: 11px; }
+.middle { display: grid; grid-template-columns: 220px 1fr; min-height: 0; }
+.bin { background: var(--panel); border-right: 1px solid var(--border); display: flex; flex-direction: column; min-height: 0; }
+.bin-header { display: flex; align-items: center; padding: 6px 8px; border-bottom: 1px solid var(--border); color: var(--muted); font-size: 12px; }
+.bin-list { overflow-y: auto; padding: 6px; display: flex; flex-direction: column; gap: 6px; }
+.bin-item { position: relative; display: flex; gap: 8px; align-items: center; padding: 6px; border-radius: 6px; background: #262b36; border: 1px solid var(--border); cursor: grab; }
+.bin-item:hover { background: #30384a; }
+.bin-item.needs-permission, .bin-item.missing, .bin-item.error { border-color: var(--danger); }
+.bin-thumb { width: 64px; height: 36px; border-radius: 3px; background: #000; flex: 0 0 auto; }
+.bin-text { min-width: 0; flex: 1; }
+.bin-name { font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bin-meta { font-size: 10px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bin-remove { position: absolute; top: 2px; right: 2px; padding: 0 5px; font-size: 11px; opacity: 0; }
+.bin-item:hover .bin-remove { opacity: 1; }
+.preview .overlay { position: absolute; inset: 0; width: 100%; height: 100%; }
+.timeline-wrap { height: 220px; }

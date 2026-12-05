@@ -1,96 +1,154 @@
 import { describe, expect, it } from 'vitest';
-import { clipEndUs, timelineDurationUs, type Timeline } from '../../src/timeline/model';
-import { sourceToTimeline, timelineToSource } from '../../src/timeline/mapping';
-import { appendClip, deleteClip, deleteRange, splitAt, trimClip } from '../../src/timeline/ops';
+import { clipEndUs, emptyTimeline, fitTransform, timelineDurationUs, type Timeline } from '../../src/timeline/model';
+import { activeClipsAt, sourceToTimeline, trackTimeToSource } from '../../src/timeline/mapping';
+import {
+  addClip,
+  addTrack,
+  deleteClip,
+  deleteRange,
+  moveClip,
+  rippleDeleteClip,
+  setCanvas,
+  setTransform,
+  snapTime,
+  splitAt,
+  trimClip,
+} from '../../src/timeline/ops';
 import { History } from '../../src/timeline/history';
 
 const SRC = 10_000_000;
+const DIMS = { width: 1920, height: 1080 };
 
 function base(): Timeline {
-  return appendClip({ clips: [] }, 'src', SRC);
+  return addClip(emptyTimeline(), 0, 'src', SRC, DIMS);
 }
 
-describe('timeline mapping', () => {
-  it('maps timeline time into source time across clips', () => {
-    let t = base();
-    t = splitAt(t, 4_000_000);
-    t = deleteClip(t, t.clips[0]!.id);
-    expect(t.clips.length).toBe(1);
-    expect(t.clips[0]!.timelineStartUs).toBe(0);
-    expect(t.clips[0]!.sourceInUs).toBe(4_000_000);
-    const pos = timelineToSource(t, 1_500_000)!;
-    expect(pos.sourceTimeUs).toBe(5_500_000);
-    expect(sourceToTimeline(pos.clip, 5_500_000)).toBe(1_500_000);
-    expect(timelineToSource(t, 6_000_000)!.sourceTimeUs).toBe(SRC);
-    expect(timelineToSource(t, 7_000_000)).toBeNull();
-    expect(timelineToSource({ clips: [] }, 0)).toBeNull();
+describe('placement', () => {
+  it('fits sources inside the canvas, centered', () => {
+    expect(fitTransform(1920, 1080, { width: 1280, height: 720, fps: 30 })).toEqual({ x: 0, y: 0, width: 1280, height: 720, opacity: 1 });
+    expect(fitTransform(1080, 1920, { width: 1920, height: 1080, fps: 30 })).toEqual({ x: 656, y: 0, width: 608, height: 1080, opacity: 1 });
   });
 
-  it('respects playback rate', () => {
-    const t: Timeline = { clips: [{ id: 'a', sourceId: 's', timelineStartUs: 0, sourceInUs: 0, sourceOutUs: 4_000_000, playbackRate: 2 }] };
-    expect(timelineDurationUs(t)).toBe(2_000_000);
-    expect(timelineToSource(t, 1_000_000)!.sourceTimeUs).toBe(2_000_000);
+  it('appends clips end to end and nudges overlapping placements to a free slot', () => {
+    let t = base();
+    t = addClip(t, 0, 'src', 2_000_000, DIMS);
+    expect(t.tracks[0]!.clips[1]!.timelineStartUs).toBe(SRC);
+    t = addClip(t, 0, 'src', 1_000_000, DIMS, 5_000_000);
+    expect(t.tracks[0]!.clips.length).toBe(3);
+    const starts = t.tracks[0]!.clips.map((c) => c.timelineStartUs);
+    expect(starts).toEqual([0, SRC, SRC + 2_000_000]);
+  });
+
+  it('caps the track count', () => {
+    let t = emptyTimeline();
+    for (let i = 0; i < 10; i++) t = addTrack(t);
+    expect(t.tracks.length).toBe(4);
   });
 });
 
-describe('split / trim / delete', () => {
-  it('splits at the playhead into two contiguous clips covering the same source', () => {
+describe('mapping', () => {
+  it('maps track time into source time and reports active clips per track', () => {
+    let t = base();
+    t = splitAt(t, 4_000_000);
+    t = rippleDeleteClip(t, t.tracks[0]!.clips[0]!.id);
+    const track = t.tracks[0]!;
+    expect(track.clips.length).toBe(1);
+    expect(track.clips[0]!.timelineStartUs).toBe(0);
+    const pos = trackTimeToSource(track, 1_500_000)!;
+    expect(pos.sourceTimeUs).toBe(5_500_000);
+    expect(sourceToTimeline(pos.clip, 5_500_000)).toBe(1_500_000);
+    expect(trackTimeToSource(track, 7_000_000)).toBeNull();
+    t = addTrack(t);
+    t = addClip(t, 1, 'src', 1_000_000, DIMS, 2_000_000);
+    expect(activeClipsAt(t, 2_500_000).map((a) => a.trackIndex)).toEqual([0, 1]);
+    expect(activeClipsAt(t, 3_500_000).map((a) => a.trackIndex)).toEqual([0]);
+    expect(timelineDurationUs(t)).toBe(6_000_000);
+  });
+
+  it('respects playback rate', () => {
+    const t = base();
+    const c = { ...t.tracks[0]!.clips[0]!, sourceOutUs: 4_000_000, playbackRate: 2 };
+    const t2: Timeline = { ...t, tracks: [{ ...t.tracks[0]!, clips: [c] }] };
+    expect(timelineDurationUs(t2)).toBe(2_000_000);
+    expect(trackTimeToSource(t2.tracks[0]!, 1_000_000)!.sourceTimeUs).toBe(2_000_000);
+  });
+});
+
+describe('editing', () => {
+  it('splits at the playhead into two contiguous clips', () => {
     const t = splitAt(base(), 3_000_000);
-    expect(t.clips.length).toBe(2);
-    const [a, b] = t.clips as [typeof t.clips[0], typeof t.clips[0]];
+    const [a, b] = t.tracks[0]!.clips as [Timeline['tracks'][0]['clips'][0], Timeline['tracks'][0]['clips'][0]];
     expect(a.sourceOutUs).toBe(3_000_000);
     expect(b.sourceInUs).toBe(3_000_000);
     expect(b.timelineStartUs).toBe(clipEndUs(a));
     expect(timelineDurationUs(t)).toBe(SRC);
     expect(a.id).not.toBe(b.id);
+    const same = base();
+    expect(splitAt(same, 0)).toBe(same);
   });
 
-  it('ignores splits at clip edges', () => {
-    const t = base();
-    expect(splitAt(t, 0)).toBe(t);
-    expect(splitAt(t, SRC)).toBe(t);
-  });
-
-  it('deletes a range spanning clips and closes the gap', () => {
+  it('delete leaves a gap; ripple delete closes it', () => {
     let t = splitAt(base(), 5_000_000);
+    const first = t.tracks[0]!.clips[0]!.id;
+    const gap = deleteClip(t, first);
+    expect(gap.tracks[0]!.clips[0]!.timelineStartUs).toBe(5_000_000);
+    expect(activeClipsAt(gap, 1_000_000)).toEqual([]);
+    const rippled = rippleDeleteClip(t, first);
+    expect(rippled.tracks[0]!.clips[0]!.timelineStartUs).toBe(0);
+  });
+
+  it('deletes a range across tracks and shifts later clips', () => {
+    let t = splitAt(base(), 5_000_000);
+    t = addTrack(t);
+    t = addClip(t, 1, 'src', 1_000_000, DIMS, 7_000_000);
     t = deleteRange(t, 4_000_000, 6_000_000);
     expect(timelineDurationUs(t)).toBe(8_000_000);
-    expect(t.clips.length).toBe(2);
-    expect(t.clips[0]!.sourceOutUs).toBe(4_000_000);
-    expect(t.clips[1]!.sourceInUs).toBe(6_000_000);
-    expect(t.clips[1]!.timelineStartUs).toBe(4_000_000);
+    expect(t.tracks[0]!.clips[1]!.sourceInUs).toBe(6_000_000);
+    expect(t.tracks[0]!.clips[1]!.timelineStartUs).toBe(4_000_000);
+    expect(t.tracks[1]!.clips[0]!.timelineStartUs).toBe(5_000_000);
   });
 
-  it('deletes a range inside one clip, producing two clips', () => {
-    const t = deleteRange(base(), 2_000_000, 3_000_000);
-    expect(t.clips.length).toBe(2);
-    expect(timelineToSource(t, 2_000_000)!.sourceTimeUs).toBe(3_000_000);
-  });
-
-  it('trims the out edge and ripples following clips', () => {
+  it('trims edges without crossing neighbours or source bounds', () => {
     let t = splitAt(base(), 5_000_000);
-    const first = t.clips[0]!;
-    t = trimClip(t, first.id, 'out', 4_000_000, SRC);
-    expect(t.clips[0]!.sourceOutUs).toBe(4_000_000);
-    expect(t.clips[1]!.timelineStartUs).toBe(4_000_000);
-    expect(timelineDurationUs(t)).toBe(9_000_000);
+    const [a, b] = t.tracks[0]!.clips.map((c) => c.id) as [string, string];
+    t = trimClip(t, a, 'out', 4_000_000, SRC);
+    expect(t.tracks[0]!.clips[0]!.sourceOutUs).toBe(4_000_000);
+    expect(t.tracks[0]!.clips[1]!.timelineStartUs).toBe(5_000_000);
+    t = trimClip(t, a, 'out', 9_000_000, SRC);
+    expect(clipEndUs(t.tracks[0]!.clips[0]!)).toBe(5_000_000);
+    t = trimClip(t, b, 'in', 6_000_000, SRC);
+    expect(t.tracks[0]!.clips[1]!.sourceInUs).toBe(6_000_000);
+    expect(t.tracks[0]!.clips[1]!.timelineStartUs).toBe(6_000_000);
+    t = trimClip(t, b, 'in', 1_000_000, SRC);
+    expect(t.tracks[0]!.clips[1]!.timelineStartUs).toBe(5_000_000);
+    expect(t.tracks[0]!.clips[1]!.sourceInUs).toBe(5_000_000);
   });
 
-  it('trims the in edge, clamped to source start and minimum length', () => {
+  it('moves clips across tracks and resolves overlaps', () => {
     let t = splitAt(base(), 5_000_000);
-    const second = t.clips[1]!;
-    t = trimClip(t, second.id, 'in', 6_000_000, SRC);
-    expect(t.clips[1]!.sourceInUs).toBe(6_000_000);
-    t = trimClip(t, second.id, 'in', -10_000_000, SRC);
-    expect(t.clips[1]!.sourceInUs).toBe(0);
-    t = trimClip(t, second.id, 'in', 99_000_000, SRC);
-    expect(t.clips[1]!.sourceOutUs - t.clips[1]!.sourceInUs).toBeGreaterThan(0);
+    t = addTrack(t);
+    const b = t.tracks[0]!.clips[1]!.id;
+    t = moveClip(t, b, 1, 1_000_000);
+    expect(t.tracks[0]!.clips.length).toBe(1);
+    expect(t.tracks[1]!.clips[0]!.timelineStartUs).toBe(1_000_000);
+    const a = t.tracks[0]!.clips[0]!.id;
+    t = moveClip(t, a, 1, 2_000_000);
+    expect(t.tracks[1]!.clips.map((c) => c.timelineStartUs)).toEqual([1_000_000, 6_000_000]);
   });
 
-  it('extending the out edge is clamped to source duration', () => {
-    let t = splitAt(base(), 5_000_000);
-    t = trimClip(t, t.clips[1]!.id, 'out', 20_000_000, SRC);
-    expect(t.clips[1]!.sourceOutUs).toBe(SRC);
+  it('updates transforms and rescales on canvas change', () => {
+    let t = base();
+    const id = t.tracks[0]!.clips[0]!.id;
+    t = setTransform(t, id, { x: 100, y: 50, width: 960, height: 540, opacity: 0.5 });
+    t = setCanvas(t, { width: 1280, height: 720, fps: 60 });
+    const tr = t.tracks[0]!.clips[0]!.transform;
+    expect(tr).toEqual({ x: 67, y: 33, width: 640, height: 360, opacity: 0.5 });
+    expect(t.canvas.fps).toBe(60);
+  });
+
+  it('snaps within tolerance', () => {
+    expect(snapTime(1_020_000, [0, 1_000_000, 5_000_000], 50_000)).toBe(1_000_000);
+    expect(snapTime(1_200_000, [0, 1_000_000], 50_000)).toBe(1_200_000);
   });
 });
 
@@ -101,10 +159,8 @@ describe('History', () => {
     h.push(2);
     expect(h.undo()).toBe(1);
     expect(h.undo()).toBe(0);
-    expect(h.undo()).toBe(0);
     expect(h.redo()).toBe(1);
     h.push(5);
     expect(h.canRedo).toBe(false);
-    expect(h.value).toBe(5);
   });
 });

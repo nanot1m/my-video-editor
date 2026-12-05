@@ -1,0 +1,339 @@
+import { MediaError } from '../../util/errors';
+import { clipEndUs, type Clip, type Track } from '../../timeline/model';
+import { clipIndexAt, nextClipIndexAfter, sourceToTimeline } from '../../timeline/mapping';
+import type { SampleIndex } from '../mp4/SampleIndex';
+import { VideoDecoderSession, decoderConfigFrom } from '../codec/VideoDecoderSession';
+import { loadChunks, prefetchRange } from '../SampleLoader';
+import type { OpenSource } from './PlaybackEngine';
+
+export interface DecodedFrame {
+  frame: VideoFrame;
+  timelineUs: number;
+  /** Timeline time at which this frame's clip ends; the frame must not be shown past it. */
+  clipEndUs: number;
+  clip: Clip;
+}
+
+interface FeedCursor {
+  clipIndex: number;
+  clip: Clip;
+  source: OpenSource;
+  nextIdx: number;
+  endIdx: number;
+  dropBeforePts: number;
+}
+
+export interface TrackPlayerOptions {
+  frameHighWater: number;
+  decodeHighWater: number;
+  batchSamples: number;
+}
+
+/**
+ * Decode pipeline for one track: walks its clips in order, decodes from the preceding keyframe,
+ * discards pre-roll, and keeps a bounded queue of frames tagged with timeline time. Owns one decoder.
+ * Cancellation is by generation: every await re-checks `gen` and bails when stale.
+ */
+export class TrackPlayer {
+  private decoder: VideoDecoderSession | null = null;
+  private feed: FeedCursor | null = null;
+  private frames: DecodedFrame[] = [];
+  private current: DecodedFrame | null = null;
+  private demand = Promise.withResolvers<void>();
+  private primed = Promise.withResolvers<void>();
+  private gen = 0;
+  private abort = new AbortController();
+  feedEnded = true;
+  prerollDropped = 0;
+  dropped = 0;
+
+  constructor(
+    private track: Track,
+    private readonly getSource: (id: string) => OpenSource | undefined,
+    private readonly onError: (err: MediaError) => void,
+    private readonly opts: TrackPlayerOptions,
+  ) {}
+
+  setTrack(track: Track): void {
+    this.track = track;
+  }
+
+  get queued(): number {
+    return this.frames.length;
+  }
+
+  get decodeQueueSize(): number {
+    return this.decoder?.queueSize ?? 0;
+  }
+
+  get decoderResets(): number {
+    return this.decoder?.resets ?? 0;
+  }
+
+  get framesDecoded(): number {
+    return this.decoder?.decoded ?? 0;
+  }
+
+  get currentFrame(): DecodedFrame | null {
+    return this.current;
+  }
+
+  bytesEstimate(): number {
+    let n = 0;
+    for (const f of this.frames) n += f.frame.allocationSize?.() ?? 0;
+    if (this.current) n += this.current.frame.allocationSize?.() ?? 0;
+    return n;
+  }
+
+  /** Resets and starts decoding at a timeline time. Resolves once the frame for that time is queued (or the track has nothing there). */
+  prime(timelineUs: number, gen: number): Promise<void> {
+    this.cancel(gen);
+    this.primed = Promise.withResolvers<void>();
+    const track = this.track;
+    let clipIndex = clipIndexAt(track, timelineUs);
+    let clip = clipIndex >= 0 ? track.clips[clipIndex]! : undefined;
+    if (clip && timelineUs >= clipEndUs(clip)) clip = undefined;
+    if (!clip) {
+      // Inside a gap: start with the next clip so playback picks it up when the clock reaches it.
+      clipIndex = nextClipIndexAfter(track, timelineUs);
+      clip = clipIndex >= 0 ? track.clips[clipIndex] : undefined;
+      if (!clip || !track.visible) {
+        this.feedEnded = true;
+        this.primed.resolve();
+        return this.primed.promise;
+      }
+      if (!this.startFeed(clipIndex, clip, clip.sourceInUs)) return this.primed.promise;
+      // Nothing is due yet, so the seek is satisfied immediately; decoding continues in the background.
+      this.primed.resolve();
+      void this.pump(gen);
+      return this.primed.promise;
+    }
+    if (!track.visible) {
+      this.feedEnded = true;
+      this.primed.resolve();
+      return this.primed.promise;
+    }
+    const local = timelineUs - clip.timelineStartUs;
+    const sourceTime = clip.sourceInUs + Math.round(local * clip.playbackRate);
+    if (!this.startFeed(clipIndex, clip, sourceTime)) return this.primed.promise;
+    void this.pump(gen);
+    return this.primed.promise;
+  }
+
+  /** Stops all work for the previous generation and closes queued frames (keeps the current frame for display). */
+  cancel(gen: number): void {
+    this.gen = gen;
+    this.abort.abort();
+    this.abort = new AbortController();
+    this.decoder?.reset();
+    for (const f of this.frames) f.frame.close();
+    this.frames = [];
+    this.feed = null;
+    this.feedEnded = false;
+    this.demand.resolve();
+  }
+
+  /** Advances to `now`: returns true if the displayed frame changed. */
+  advance(now: number): boolean {
+    let changed = false;
+    while (this.frames.length > 0 && this.frames[0]!.timelineUs <= now) {
+      const f = this.frames.shift()!;
+      if (this.current) {
+        if (changed) this.dropped++;
+        this.current.frame.close();
+      }
+      this.current = f;
+      changed = true;
+    }
+    if (this.current && now >= this.current.clipEndUs) {
+      this.current.frame.close();
+      this.current = null;
+      changed = true;
+    }
+    if (changed) this.demand.resolve();
+    return changed;
+  }
+
+  /** Shows the head frame immediately (used right after a seek while paused). */
+  presentHead(now: number): void {
+    this.advance(now);
+    if (!this.current && this.frames.length > 0 && this.frames[0]!.timelineUs <= now + 1) {
+      this.current = this.frames.shift()!;
+    }
+  }
+
+  /** True when the clock has run past the last queued frame and more are expected. */
+  isStarving(now: number): boolean {
+    if (this.frames.length > 0) return false;
+    if (this.feedEnded && this.decodeQueueSize === 0) return false;
+    const feed = this.feed;
+    if (!feed) return false;
+    // Not starving if we're in a gap before the next clip.
+    if (now < feed.clip.timelineStartUs) return false;
+    const cur = this.current;
+    const lastEnd = cur ? cur.timelineUs + (cur.frame.duration ?? 0) : feed.clip.timelineStartUs;
+    return now - lastEnd > 120_000;
+  }
+
+  /** Resolves once a frame at or past `now` is available or the track has no more frames. */
+  async waitForFrame(now: number, gen: number): Promise<void> {
+    while (gen === this.gen && this.isStarving(now)) {
+      this.demand = Promise.withResolvers<void>();
+      await Promise.race([this.demand.promise, this.primed.promise]);
+      if (this.frames.length > 0) return;
+      await new Promise((r) => setTimeout(r, 4));
+    }
+  }
+
+  /** Sequential access for export: returns the frame displayed at `t`, decoding as needed. */
+  async frameAt(t: number, gen: number): Promise<DecodedFrame | null> {
+    const feedingAhead = () => !this.feedEnded || this.decodeQueueSize > 0 || this.frames.length > 0;
+    for (let i = 0; i < 100_000 && gen === this.gen; i++) {
+      this.advance(t);
+      const head = this.frames[0];
+      if (this.current && (!head || head.timelineUs > t)) return this.current;
+      if (!this.current && head && head.timelineUs > t) return null;
+      if (!feedingAhead()) return this.current;
+      if (this.feed && t < this.feed.clip.timelineStartUs) return null;
+      this.demand = Promise.withResolvers<void>();
+      await Promise.race([this.demand.promise, new Promise((r) => setTimeout(r, 2))]);
+    }
+    return null;
+  }
+
+  private ensureDecoder(src: OpenSource): VideoDecoderSession {
+    if (!this.decoder) {
+      this.decoder = new VideoDecoderSession(
+        (frame) => this.onFrame(frame),
+        (err) => {
+          this.onError(err);
+          this.decoder?.close();
+          this.decoder = null;
+        },
+        () => this.demand.resolve(),
+      );
+    }
+    this.decoder.configure(src.id, decoderConfigFrom(src.parsed.codec));
+    return this.decoder;
+  }
+
+  private clipEndDecodeIdx(index: SampleIndex, clip: Clip): number {
+    const lastShown = index.findSampleAtPts(Math.max(clip.sourceInUs, clip.sourceOutUs - 1));
+    return index.decodeRangeFor(lastShown).end;
+  }
+
+  private startFeed(clipIndex: number, clip: Clip, sourceTimeUs: number): boolean {
+    const source = this.getSource(clip.sourceId);
+    if (!source) {
+      this.onError(new MediaError('file-missing', `Source for clip is not open`));
+      this.feedEnded = true;
+      this.primed.resolve();
+      return false;
+    }
+    const index = source.parsed.index;
+    const t = Math.max(clip.sourceInUs, Math.min(clip.sourceOutUs - 1, sourceTimeUs));
+    const target = index.findSampleAtPts(t);
+    this.feed = {
+      clipIndex,
+      clip,
+      source,
+      nextIdx: index.keyframeBefore(target),
+      endIdx: Math.max(index.decodeRangeFor(target).end, this.clipEndDecodeIdx(index, clip)),
+      dropBeforePts: Math.max(index.ptsUs(target), clip.sourceInUs),
+    };
+    this.feedEnded = false;
+    return true;
+  }
+
+  private advanceFeed(): boolean {
+    if (!this.feed) return false;
+    const next = this.track.clips[this.feed.clipIndex + 1];
+    if (!next) return false;
+    return this.startFeed(this.feed.clipIndex + 1, next, next.sourceInUs);
+  }
+
+  private inFlight(): number {
+    return this.frames.length + this.decodeQueueSize;
+  }
+
+  private hasDemand(): boolean {
+    return this.inFlight() < this.opts.frameHighWater && this.decodeQueueSize < this.opts.decodeHighWater;
+  }
+
+  private async waitForDemand(gen: number): Promise<void> {
+    while (gen === this.gen && !this.hasDemand()) {
+      this.demand = Promise.withResolvers<void>();
+      await this.demand.promise;
+    }
+  }
+
+  private async pump(gen: number): Promise<void> {
+    try {
+      while (gen === this.gen && this.feed) {
+        await this.waitForDemand(gen);
+        if (gen !== this.gen) return;
+        const feed = this.feed;
+        if (!feed) return;
+        const decoder = this.ensureDecoder(feed.source);
+        const index = feed.source.parsed.index;
+        if (feed.nextIdx > feed.endIdx) {
+          await decoder.flush();
+          if (gen !== this.gen) return;
+          if (!this.advanceFeed()) {
+            this.feedEnded = true;
+            this.feed = null;
+            this.primed.resolve();
+            this.demand.resolve();
+            return;
+          }
+          continue;
+        }
+        const budget = Math.max(1, Math.min(this.opts.batchSamples, this.opts.frameHighWater - this.inFlight()));
+        const batchEnd = Math.min(feed.endIdx, feed.nextIdx + budget - 1);
+        const signal = this.abort.signal;
+        let chunks: EncodedVideoChunk[];
+        try {
+          chunks = await loadChunks(index, feed.source.reader, feed.nextIdx, batchEnd, signal);
+        } catch (e) {
+          if (gen !== this.gen || MediaError.isAbort(e)) return;
+          throw e;
+        }
+        if (gen !== this.gen || this.feed !== feed) return;
+        for (const c of chunks) decoder.decode(c);
+        feed.nextIdx = batchEnd + 1;
+        const ahead = prefetchRange(index, feed.nextIdx, this.opts.batchSamples * 2);
+        if (ahead && feed.nextIdx <= feed.endIdx) feed.source.reader.prefetch?.(ahead.offset, ahead.length, signal);
+      }
+    } catch (e) {
+      if (gen !== this.gen) return;
+      this.onError(e instanceof MediaError ? e : new MediaError('read-failed', String(e), e));
+      this.feedEnded = true;
+      this.primed.resolve();
+    }
+  }
+
+  private onFrame(frame: VideoFrame): void {
+    const feed = this.feed;
+    if (!feed) {
+      frame.close();
+      return;
+    }
+    const pts = frame.timestamp;
+    if (pts < feed.dropBeforePts || pts >= feed.clip.sourceOutUs) {
+      frame.close();
+      this.prerollDropped++;
+      return;
+    }
+    this.frames.push({ frame, timelineUs: sourceToTimeline(feed.clip, pts), clipEndUs: clipEndUs(feed.clip), clip: feed.clip });
+    this.primed.resolve();
+    this.demand.resolve();
+  }
+
+  dispose(): void {
+    this.cancel(this.gen + 1);
+    this.current?.frame.close();
+    this.current = null;
+    this.decoder?.close();
+    this.decoder = null;
+  }
+}
