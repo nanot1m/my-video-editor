@@ -1,0 +1,32 @@
+{
+  "name": "my-video-editor",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc -b && vite build",
+    "preview": "vite preview",
+    "typecheck": "tsc -b",
+    "test": "vitest run",
+    "test:e2e": "playwright test",
+    "fixtures": "node scripts/make-fixtures.mjs"
+  },
+  "dependencies": {
+    "idb": "^8.0.4",
+    "mp4box": "^2.6.0"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.65.2",
+    "@types/dom-webcodecs": "^0.1.19",
+    "@types/node": "^26.6.11",
+    "@types/pngjs": "^6.0.5",
+    "@types/wicg-file-system-access": "^2023.10.7",
+    "fake-indexeddb": "^6.2.9",
+    "pngjs": "^7.0.0",
+    "typescript": "^7.0.2",
+    "vite": "^8.4.1",
+    "vite-plugin-pwa": "^2.0.0",
+    "vitest": "^5.1.2"
+  }
+}

@@ -1,0 +1,56 @@
+:root {
+  color-scheme: dark;
+  --bg: #111318;
+  --panel: #1a1d24;
+  --border: #2a2f3a;
+  --text: #e6e8ee;
+  --muted: #8a91a3;
+  --accent: #5b9cf6;
+  --clip: #2f6fb0;
+  --clip-selected: #4d8fe0;
+  --danger: #e06c75;
+  font-family: system-ui, -apple-system, 'Segoe UI', sans-serif;
+  font-size: 13px;
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text); overflow: hidden; }
+#app { display: grid; grid-template-rows: auto 1fr auto auto auto; height: 100vh; }
+.toolbar, .transport, .statusbar { display: flex; align-items: center; gap: 6px; padding: 6px 10px; background: var(--panel); border-bottom: 1px solid var(--border); }
+.toolbar, .transport { height: 38px; white-space: nowrap; }
+.statusbar { border-top: 1px solid var(--border); border-bottom: none; color: var(--muted); font-variant-numeric: tabular-nums; flex-wrap: nowrap; height: 34px; white-space: nowrap; overflow: hidden; }
+.statusbar > span { flex: 0 0 auto; }
+.statusbar .metric { min-width: 120px; }
+.statusbar span b { color: var(--text); font-weight: 500; display: inline-block; min-width: 2ch; text-align: right; }
+button { background: #262b36; color: var(--text); border: 1px solid var(--border); border-radius: 4px; padding: 4px 10px; cursor: pointer; font: inherit; }
+button:hover:not(:disabled) { background: #30384a; }
+button:disabled { opacity: 0.45; cursor: default; }
+button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+.spacer { flex: 1; }
+.project-name { background: transparent; border: 1px solid transparent; color: var(--text); padding: 4px 6px; font: inherit; width: 180px; }
+.project-name:focus { border-color: var(--border); outline: none; }
+.preview { position: relative; background: #000; min-height: 0; display: flex; align-items: center; justify-content: center; }
+.preview canvas { width: 100%; height: 100%; display: block; }
+.preview.dragover::after { content: 'Drop MP4 files to import'; position: absolute; inset: 12px; border: 2px dashed var(--accent); display: flex; align-items: center; justify-content: center; font-size: 18px; color: var(--accent); background: rgba(17, 19, 24, 0.6); }
+.preview .empty { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px; color: var(--muted); pointer-events: none; }
+.preview .empty button { pointer-events: auto; }
+.timecode { font-variant-numeric: tabular-nums; font-family: ui-monospace, Menlo, monospace; min-width: 110px; }
+.timeline-wrap { position: relative; height: 150px; background: #14171d; border-top: 1px solid var(--border); user-select: none; }
+.timeline-wrap canvas { width: 100%; height: 100%; display: block; cursor: default; }
+.notice { color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.statusbar .notice { flex: 1 1 0; min-width: 0; text-align: right; }
+.sources { display: flex; gap: 6px; flex-wrap: nowrap; overflow: hidden; flex: 0 1 auto; min-width: 0; }
+.source-chip { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 220px; }
+.source-chip { display: inline-flex; align-items: center; gap: 6px; padding: 2px 8px; border-radius: 10px; background: #262b36; border: 1px solid var(--border); font-size: 12px; }
+.source-chip.needs-permission, .source-chip.missing, .source-chip.changed, .source-chip.error { border-color: var(--danger); }
+.source-chip button { padding: 1px 6px; font-size: 11px; }
+.diag { position: absolute; right: 10px; top: 10px; background: rgba(20, 23, 29, 0.92); border: 1px solid var(--border); border-radius: 6px; padding: 8px 10px; font-family: ui-monospace, Menlo, monospace; font-size: 11px; line-height: 1.5; color: var(--text); min-width: 260px; }
+.diag h4 { margin: 0 0 4px; font-size: 11px; color: var(--muted); font-weight: 500; text-transform: uppercase; letter-spacing: 0.04em; }
+.diag table { border-collapse: collapse; width: 100%; }
+.diag td { padding: 0 6px 0 0; white-space: nowrap; }
+.diag td:last-child { text-align: right; width: 100%; }
+.hidden { display: none !important; }
+.menu { position: absolute; z-index: 10; background: var(--panel); border: 1px solid var(--border); border-radius: 6px; padding: 4px; min-width: 240px; box-shadow: 0 8px 24px rgba(0,0,0,0.5); }
+.menu button { display: block; width: 100%; text-align: left; background: transparent; border: none; padding: 6px 10px; }
+.menu button:hover { background: #30384a; }
+.menu .muted { color: var(--muted); font-size: 11px; padding: 4px 10px; }
+kbd { background: #262b36; border: 1px solid var(--border); border-radius: 3px; padding: 0 4px; font-family: ui-monospace, Menlo, monospace; font-size: 11px; }
