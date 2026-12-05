@@ -100,18 +100,31 @@ async function toggleProjectsMenu(app: App, anchor: HTMLElement): Promise<void> 
 
 async function exportVideo(app: App): Promise<void> {
   if (!('showSaveFilePicker' in window)) {
-    app.notify('Export needs the File System Access API (Chrome).');
+    alert('Export needs the File System Access API (Chrome).');
     return;
   }
+  let plan: { warnings: string[]; estimatedBytes: number };
+  try {
+    plan = await app.media.planExport(app.state.timeline);
+  } catch (e) {
+    alert(`Cannot export this timeline with stream copy:\n\n${(e as Error).message}`);
+    return;
+  }
+  const mib = (plan.estimatedBytes / 1048576).toFixed(1);
+  const summary = `Stream-copy export, about ${mib} MiB.` + (plan.warnings.length ? `\n\n${plan.warnings.join('\n')}` : '');
+  if (!confirm(`${summary}\n\nContinue?`)) return;
   try {
     const handle = await window.showSaveFilePicker({
       suggestedName: `${app.state.projectName}.mp4`,
       types: [{ description: 'MP4 video', accept: { 'video/mp4': ['.mp4'] } }],
     });
-    app.notify('Exporting…');
-    const r = await app.media.export(handle, app.state.timeline, (f, m) => app.notify(`Export ${(f * 100).toFixed(0)}%: ${m}`));
-    app.notify(`Exported ${(r.bytes / 1024 / 1024).toFixed(1)} MiB${r.warnings.length ? `. ${r.warnings.join(' ')}` : ''}`);
+    app.notify('Exporting… the file stays empty until the export completes.');
+    const r = await app.media.export(handle, app.state.timeline, (f, m) => app.notify(`Exporting ${(f * 100).toFixed(0)}% (${m})`));
+    app.notify(`Exported ${(r.bytes / 1048576).toFixed(1)} MiB to ${handle.name}`);
   } catch (e) {
-    if ((e as DOMException).name !== 'AbortError') app.notify(`Export failed: ${(e as Error).message}`);
+    if ((e as DOMException).name === 'AbortError') return;
+    console.error(e);
+    alert(`Export failed:\n\n${(e as Error).message}`);
+    app.notify(`Export failed: ${(e as Error).message}`);
   }
 }

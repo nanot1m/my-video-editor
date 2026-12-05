@@ -10,6 +10,11 @@ export interface ExportResult {
   warnings: string[];
 }
 
+export interface ExportPlan {
+  warnings: string[];
+  estimatedBytes: number;
+}
+
 interface OutSample {
   size: number;
   offset: number;
@@ -34,34 +39,49 @@ const WRITE_BATCH_BYTES = 8 * 1024 * 1024;
  * end of the dependency chain of the last wanted frame. Every adjustment is reported as a warning.
  * Audio is not carried over. The output is written incrementally; only the sample table is kept in memory.
  */
-export async function exportTimeline(
-  handle: FileSystemFileHandle,
-  timeline: Timeline,
-  getSource: (id: string) => OpenSource | undefined,
-  progress: (fraction: number, message: string) => void,
-): Promise<ExportResult> {
+/** Validates the timeline for stream copy and reports every cut adjustment. Throws MediaError when impossible. */
+export function planExport(timeline: Timeline, getSource: (id: string) => OpenSource | undefined): { plans: ClipPlan[]; plan: ExportPlan } {
   if (timeline.clips.length === 0) throw new MediaError('export-unsupported', 'Timeline is empty');
   const warnings: string[] = [];
   const plans: ClipPlan[] = [];
   let first: OpenSource | undefined;
   for (const clip of timeline.clips) {
     const source = getSource(clip.sourceId);
-    if (!source) throw new MediaError('file-missing', `Source ${clip.sourceId} is not open`);
+    if (!source) throw new MediaError('file-missing', `A clip refers to a source that is not open (missing file or permission not granted)`);
     if (clip.playbackRate !== 1) throw new MediaError('export-unsupported', 'Stream copy cannot change playback rate');
     first ??= source;
     if (source !== first && !sameCodec(first.parsed.codec, source.parsed.codec)) {
-      throw new MediaError('export-unsupported', 'Stream copy requires every clip to share one codec configuration');
+      throw new MediaError(
+        'export-unsupported',
+        `Stream copy needs one codec configuration, but the timeline mixes ${describe(first)} and ${describe(source)}. Export clips from one source at a time.`,
+      );
     }
     if (source.parsed.timescale !== first.parsed.timescale) {
       throw new MediaError('export-unsupported', 'Stream copy requires every clip to share one timescale');
     }
     plans.push(planClip(clip, source, warnings));
   }
-  const codec = first!.parsed.codec;
-  const timescale = first!.parsed.timescale;
   if (plans.some((p) => p.source.parsed.hasAudio)) warnings.push('Audio tracks were not exported.');
+  const estimatedBytes = plans.reduce((a, p) => a + rangeBytes(p.source.parsed.index, p.start, p.end), 0);
+  return { plans, plan: { warnings, estimatedBytes } };
+}
 
-  const totalBytes = plans.reduce((a, p) => a + rangeBytes(p.source.parsed.index, p.start, p.end), 0);
+function describe(s: OpenSource): string {
+  return `${s.parsed.codec.codec} ${s.parsed.codec.codedWidth}x${s.parsed.codec.codedHeight}`;
+}
+
+export async function exportTimeline(
+  handle: FileSystemFileHandle,
+  timeline: Timeline,
+  getSource: (id: string) => OpenSource | undefined,
+  progress: (fraction: number, message: string) => void,
+): Promise<ExportResult> {
+  const { plans, plan } = planExport(timeline, getSource);
+  const warnings = plan.warnings;
+  const first = plans[0]!.source;
+  const codec = first.parsed.codec;
+  const timescale = first.parsed.timescale;
+  const totalBytes = plan.estimatedBytes;
   const writable = await handle.createWritable({ keepExistingData: false });
   const samples: OutSample[] = [];
   let written = 0;
@@ -107,7 +127,7 @@ export async function exportTimeline(
           });
           written += size;
         }
-        progress(Math.min(0.99, (written - mdatStart) / Math.max(1, totalBytes)), `Copying ${plan.clip.sourceId.slice(0, 8)}`);
+        progress(Math.min(0.99, (written - mdatStart) / Math.max(1, totalBytes)), `${(written / 1048576).toFixed(0)} of ${(totalBytes / 1048576).toFixed(0)} MiB`);
         i = j + 1;
       }
       const last = samples[samples.length - 1]!;

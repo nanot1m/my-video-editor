@@ -20,6 +20,7 @@ export class MediaClient {
   private opens = new Map<string, PromiseWithResolvers<OpenedSource>>();
   private thumbs = new Map<number, PromiseWithResolvers<ImageBitmap | null>>();
   private exports = new Map<number, { resolve: (r: { bytes: number; warnings: string[] }) => void; reject: (e: unknown) => void; progress: (f: number, m: string) => void }>();
+  private plans = new Map<number, PromiseWithResolvers<{ warnings: string[]; estimatedBytes: number }>>();
   private nextRequest = 1;
   private listeners: { [K in keyof MediaClientEvents]: Set<MediaClientEvents[K]> } = {
     status: new Set(),
@@ -95,6 +96,14 @@ export class MediaClient {
     return p.promise;
   }
 
+  planExport(timeline: Timeline): Promise<{ warnings: string[]; estimatedBytes: number }> {
+    const requestId = this.nextRequest++;
+    const p = Promise.withResolvers<{ warnings: string[]; estimatedBytes: number }>();
+    this.plans.set(requestId, p);
+    this.send({ type: 'export-plan', requestId, timeline });
+    return p.promise;
+  }
+
   export(handle: FileSystemFileHandle, timeline: Timeline, progress: (f: number, m: string) => void): Promise<{ bytes: number; warnings: string[] }> {
     const requestId = this.nextRequest++;
     return new Promise((resolve, reject) => {
@@ -139,6 +148,12 @@ export class MediaClient {
         p?.resolve(msg.bitmap);
         break;
       }
+      case 'export-plan': {
+        const p = this.plans.get(msg.requestId);
+        this.plans.delete(msg.requestId);
+        p?.resolve({ warnings: msg.warnings, estimatedBytes: msg.estimatedBytes });
+        break;
+      }
       case 'export-progress':
         this.exports.get(msg.requestId)?.progress(msg.fraction, msg.message);
         break;
@@ -149,9 +164,13 @@ export class MediaClient {
         break;
       }
       case 'export-error': {
+        const err = new MediaError(msg.code, msg.message);
         const e = this.exports.get(msg.requestId);
         this.exports.delete(msg.requestId);
-        e?.reject(new MediaError(msg.code, msg.message));
+        e?.reject(err);
+        const p = this.plans.get(msg.requestId);
+        this.plans.delete(msg.requestId);
+        p?.reject(err);
         break;
       }
     }

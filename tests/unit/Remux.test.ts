@@ -161,3 +161,18 @@ describe('stream-copy export', () => {
     }
   });
 });
+
+describe('export planning', () => {
+  it.skipIf(!hasFixture('real-1080p.mp4') || !hasFixture('short-bframes.mp4'))('rejects mixed codec configurations with an actionable message', async () => {
+    const { planExport } = await import('../../src/media/export/Remux');
+    const a = await openSource('real-1080p.mp4');
+    const b = await openSource('short-bframes.mp4');
+    let t = appendClip({ clips: [] }, a.id, a.parsed.durationUs);
+    t = appendClip(t, b.id, b.parsed.durationUs);
+    expect(() => planExport(t, (id) => (id === a.id ? a : b))).toThrow(/mixes avc1\.640028 1920x1080 and avc1\.64001e 640x360/);
+    expect(() => planExport(t, () => undefined)).toThrow(/not open/);
+    const single = planExport({ clips: [t.clips[0]!] }, () => a);
+    expect(single.plan.estimatedBytes).toBeGreaterThan(10_000_000);
+    expect(single.plan.warnings).toEqual(['Audio tracks were not exported.']);
+  });
+});
