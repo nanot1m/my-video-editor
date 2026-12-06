@@ -78,8 +78,8 @@ export class MediaClient {
     this.send({ type: 'timeline', timeline });
   }
 
-  seek(timeUs: number): void {
-    this.send({ type: 'seek', timeUs });
+  seek(timeUs: number, coarse = false): void {
+    this.send({ type: 'seek', timeUs, coarse });
   }
 
   play(): void {

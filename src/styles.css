@@ -51,7 +51,7 @@ button.primary { background: var(--accent); border-color: var(--accent); color: 
 .hidden { display: none !important; }
 .menu { position: absolute; z-index: 10; background: var(--panel); border: 1px solid var(--border); border-radius: 6px; padding: 4px; min-width: 240px; box-shadow: 0 8px 24px rgba(0,0,0,0.5); }
 .menu button { display: block; width: 100%; text-align: left; background: transparent; border: none; padding: 6px 10px; }
-.menu button:hover { background: #30384a; }
+.menu button:hover, .menu button:focus-visible { background: #30384a; outline: none; }
 .menu .muted { color: var(--muted); font-size: 11px; padding: 4px 10px; }
 kbd { background: #262b36; border: 1px solid var(--border); border-radius: 3px; padding: 0 4px; font-family: ui-monospace, Menlo, monospace; font-size: 11px; }
 .middle { display: grid; grid-template-columns: 220px 1fr; min-height: 0; }

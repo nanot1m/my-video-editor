@@ -114,7 +114,7 @@ ctx.onmessage = (ev: MessageEvent<MainToWorker>) => {
       engine.setTimeline(msg.timeline);
       break;
     case 'seek':
-      engine.seek(msg.timeUs);
+      engine.seek(msg.timeUs, msg.coarse === true);
       break;
     case 'play':
       engine.play();

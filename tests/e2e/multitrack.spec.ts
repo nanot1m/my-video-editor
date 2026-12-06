@@ -152,3 +152,33 @@ test('media bin items drag onto a track at the drop position', async ({ page }) 
   expect(onTop[0]!.timelineStartUs).toBeGreaterThan(1_000_000);
   expect(onTop[0]!.timelineStartUs).toBeLessThan(4_000_000);
 });
+
+test('canvas menu applies presets by click and by keyboard', async ({ page }) => {
+  await page.goto('/');
+  await page.evaluate(() => (window as unknown as AppWin).__app.newProject());
+  await importFixture(page, 'short-baseline.mp4');
+  expect((await snapshot(page)).canvas).toEqual({ width: 640, height: 360, fps: 30 });
+  await page.click('#canvas-button');
+  await page.getByRole('menuitem', { name: /720p/ }).click();
+  await expect.poll(async () => (await snapshot(page)).canvas.width).toBe(1280);
+  await expect(page.locator('#canvas-menu')).toHaveCount(0);
+  // Keyboard: open, arrow to "60 fps" from the focused checked item, Enter.
+  await page.click('#canvas-button');
+  const menu = page.locator('#canvas-menu');
+  await expect(menu).toBeVisible();
+  await expect(page.locator('#canvas-menu button:focus')).toHaveText(/720p/);
+  await page.keyboard.press('End');
+  await expect(page.locator('#canvas-menu button:focus')).toHaveText(/60 fps/);
+  await page.keyboard.press('Enter');
+  await expect.poll(async () => (await snapshot(page)).canvas.fps).toBe(60);
+  await expect(menu).toHaveCount(0);
+  // Shortcuts are suppressed while a menu is open: 's' must not split.
+  await seekAndSettle(page, 2_000_000);
+  await page.click('#canvas-button');
+  await page.keyboard.press('s');
+  await page.keyboard.press('Escape');
+  expect((await snapshot(page)).clips.length).toBe(1);
+  // Placement rescaled with the canvas: the fit clip now spans 1280x720.
+  await page.keyboard.press('s');
+  expect((await snapshot(page)).clips.length).toBe(2);
+});

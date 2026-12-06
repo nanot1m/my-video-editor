@@ -34,6 +34,7 @@ MediaClient    typed postMessage ──▶ Compositor        layers → Offscree
 - **Reader** (`src/media/reader`): chunk-aligned (1 MiB) reads over `Blob.slice`, in-flight dedupe, adjacent-chunk coalescing up to 8 MiB, byte-bounded LRU (96 MiB), concurrency limit of 4. Blob reads can't be cancelled, so aborts release the caller and let the read land in cache.
 - **Index** (`src/media/mp4`): MP4Box parses only the bytes it asks for; a trailing `moov` costs one head read and one tail read. Samples are stored in typed arrays (~36 bytes/sample), with a pts-sorted order array and keyframe table. Edit-list `media_time` is applied so pts starts at 0.
 - **Engine** (`src/media/playback`): `TrackPlayer` owns one decoder per track, decodes from the preceding keyframe, discards pre-roll, and keeps a bounded queue (decoded frames + decoder inputs < 8) of frames tagged with timeline time. `PlaybackEngine` primes all players at a seek time, then composites once every player has its frame; `play()` runs a shared monotonic clock and composites on `requestAnimationFrame` whenever a player's frame changed. A generation counter cancels stale work across players. A starving track pauses the clock (buffering) and resumes re-anchored.
+- **Interaction**: scrubbing sends one coarse seek per animation frame (decode only the preceding keyframe, ~8 ms at 1080p) and an exact seek when the pointer rests for 80 ms or lifts. Forward exact seeks inside the GOP being decoded continue it (no decoder reset, sub-millisecond). Timeline updates are diffed per track in the worker: transform, opacity and canvas changes re-composite from held frames without decoding; only tracks whose clip timing changed are re-primed.
 - **Timeline** (`src/timeline`): up to 4 tracks, gaps allowed, top track on top. Clips carry a `transform` in project pixels; the canvas has size and fps. Split, trim (bounded by neighbours), delete (gap) or ripple delete, move across tracks with overlap resolution and snapping, range delete across tracks. Canvas resize rescales placements. Undo/redo is snapshot based; drags are one undo step.
 - **Export** (`src/media/export`): the planner picks stream copy when the output is exactly one unscaled source at normal speed (in-points snap to keyframes, out-points extend to the GOP's dependency chain; each adjustment is a warning). Otherwise it re-encodes: each track gets its own `TrackPlayer`, frames are pulled sequentially at the project fps, composited into a project-size canvas and encoded with `VideoEncoder` (H.264, ~0.1 bit/pixel/frame). Both paths stream into `Mp4Writer` (ftyp, 64-bit mdat, moov at end).
 
@@ -46,9 +47,11 @@ MediaClient    typed postMessage ──▶ Compositor        layers → Offscree
 | 1080p real-world sample (High profile, B-frames, AAC) | frame-accurate seek, playback, export decodes cleanly in ffmpeg |
 | moov-at-end, baseline, B-frames, VFR | all index without reading the payload; presentation order is monotonic |
 | 60 synchronous seeks | only the last completes; decoded queue ≤ 16 |
+| 1080p sample, 60 transform updates while paused | 0 frames decoded, 0 decoder resets, ~6 ms per update |
+| 1080p sample, seeks | exact 20–30 ms (45–70 frames decoded), coarse 7–10 ms (1 frame), forward step in GOP 0.3 ms |
 | Two tracks, picture-in-picture overlay | composites, plays at ≥20 fps in headless software decode, re-encodes to 1280x720 and re-imports |
 
-Test counts: 50 unit (Vitest), 17 browser (Playwright). Exported files are validated by re-parsing, byte-comparing samples with the source, re-importing in the app, and decoding with ffmpeg.
+Test counts: 50 unit (Vitest), 20 browser (Playwright). Exported files are validated by re-parsing, byte-comparing samples with the source, re-importing in the app, and decoding with ffmpeg.
 
 ## Keyboard
 

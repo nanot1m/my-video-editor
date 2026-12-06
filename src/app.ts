@@ -378,10 +378,26 @@ export class App {
     this.update({ selectedClipId: f ? id : null, selectedTrack: f ? f.trackIndex : this.state.selectedTrack });
   }
 
+  private refineTimer: ReturnType<typeof setTimeout> | null = null;
+
   seek(timeUs: number): void {
+    if (this.refineTimer) clearTimeout(this.refineTimer);
+    this.refineTimer = null;
     const t = Math.max(0, Math.min(timelineDurationUs(this.state.timeline), timeUs));
     this.update({ playheadUs: t });
     this.media.seek(t);
+  }
+
+  /** Keyframe-only seek for drags; the exact frame follows once the pointer rests for a moment. */
+  scrub(timeUs: number): void {
+    const t = Math.max(0, Math.min(timelineDurationUs(this.state.timeline), timeUs));
+    this.update({ playheadUs: t });
+    this.media.seek(t, true);
+    if (this.refineTimer) clearTimeout(this.refineTimer);
+    this.refineTimer = setTimeout(() => {
+      this.refineTimer = null;
+      this.media.seek(this.state.playheadUs);
+    }, 80);
   }
 
   togglePlay(): void {

@@ -58,17 +58,43 @@ function closeMenus(): void {
 
 function openMenu(anchor: HTMLElement, menu: HTMLElement): void {
   closeMenus();
+  menu.setAttribute('role', 'menu');
   const r = anchor.getBoundingClientRect();
   menu.style.left = `${r.left}px`;
   menu.style.top = `${r.bottom + 4}px`;
   document.body.append(menu);
-  const close = (ev: MouseEvent) => {
-    if (!menu.contains(ev.target as Node) || (ev.target as HTMLElement).tagName === 'BUTTON') {
-      menu.remove();
-      document.removeEventListener('mousedown', close, true);
-    }
+  const items = () => [...menu.querySelectorAll('button')];
+  for (const b of items()) b.setAttribute('role', 'menuitem');
+  const dismiss = () => {
+    menu.remove();
+    document.removeEventListener('mousedown', outside, true);
+    document.removeEventListener('keydown', keys, true);
+    anchor.focus();
   };
-  setTimeout(() => document.addEventListener('mousedown', close, true));
+  const outside = (ev: MouseEvent) => {
+    if (!menu.contains(ev.target as Node)) dismiss();
+  };
+  // Items act on click, so dismissal must wait until after the click has dispatched.
+  menu.addEventListener('click', (ev) => {
+    if ((ev.target as HTMLElement).closest('button')) setTimeout(dismiss);
+  });
+  const keys = (ev: KeyboardEvent) => {
+    const list = items();
+    const i = list.indexOf(document.activeElement as HTMLButtonElement);
+    const focus = (n: number) => list[(n + list.length) % list.length]?.focus();
+    if (ev.key === 'ArrowDown') focus(i + 1);
+    else if (ev.key === 'ArrowUp') focus(i - 1);
+    else if (ev.key === 'Home') focus(0);
+    else if (ev.key === 'End') focus(list.length - 1);
+    else if (ev.key === 'Escape') dismiss();
+    else if (ev.key === 'Tab') dismiss();
+    else return;
+    ev.preventDefault();
+    ev.stopPropagation();
+  };
+  document.addEventListener('keydown', keys, true);
+  setTimeout(() => document.addEventListener('mousedown', outside, true));
+  (items().find((b) => b.textContent?.includes('✓')) ?? items()[0])?.focus();
 }
 
 function toggleCanvasMenu(app: App, anchor: HTMLElement): void {

@@ -39,6 +39,18 @@ export function createTimeline(app: App): TimelineView {
   let height = 0;
   let drag: Drag | null = null;
   let hover: { clipId: string; edge: 'in' | 'out' } | null = null;
+  let pendingScrubUs: number | null = null;
+  let scrubRaf = 0;
+  // One coarse seek per animation frame no matter how fast the pointer moves.
+  const scrubTo = (us: number) => {
+    pendingScrubUs = Math.max(0, us);
+    if (scrubRaf) return;
+    scrubRaf = requestAnimationFrame(() => {
+      scrubRaf = 0;
+      if (pendingScrubUs !== null) app.scrub(pendingScrubUs);
+      pendingScrubUs = null;
+    });
+  };
   let dropHint: { track: number; timeUs: number } | null = null;
   const thumbs = new Map<string, ImageBitmap | 'pending' | 'none'>();
 
@@ -285,7 +297,7 @@ export function createTimeline(app: App): TimelineView {
     if (y > RULER_H) app.selectClip(null);
     drag = { kind: 'scrub' };
     app.media.pause();
-    app.seek(Math.max(0, usOf(x)));
+    scrubTo(usOf(x));
   });
 
   canvas.addEventListener('pointermove', (e) => {
@@ -301,7 +313,7 @@ export function createTimeline(app: App): TimelineView {
       canvas.style.cursor = next ? 'ew-resize' : hit ? 'grab' : x < HEADER_W ? 'pointer' : y < RULER_H ? 'text' : 'default';
       return;
     }
-    if (drag.kind === 'scrub') app.seek(Math.max(0, usOf(x)));
+    if (drag.kind === 'scrub') scrubTo(usOf(x));
     else if (drag.kind === 'trim') app.trimPreview(drag.clipId, drag.edge, snapped(usOf(x), drag.clipId));
     else if (drag.kind === 'move') {
       if (!drag.moved) {
@@ -320,6 +332,12 @@ export function createTimeline(app: App): TimelineView {
   });
 
   const endDrag = () => {
+    if (drag?.kind === 'scrub') {
+      if (scrubRaf) cancelAnimationFrame(scrubRaf);
+      scrubRaf = 0;
+      app.seek(pendingScrubUs ?? app.state.playheadUs);
+      pendingScrubUs = null;
+    }
     drag = null;
     canvas.style.cursor = 'default';
   };

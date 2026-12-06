@@ -7,6 +7,8 @@ export function decoderConfigFrom(c: VideoCodecConfig): VideoDecoderConfig {
     codedWidth: c.codedWidth,
     codedHeight: c.codedHeight,
     hardwareAcceleration: 'no-preference',
+    // Emit frames as soon as they're decodable so a seek target isn't held back by reorder buffering.
+    optimizeForLatency: true,
   };
   if (c.description && !c.inBandParameterSets) cfg.description = c.description;
   return cfg;

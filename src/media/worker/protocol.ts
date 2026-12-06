@@ -45,6 +45,11 @@ export interface Metrics {
   prerollDropped: number;
   hardwareAccelerated: 'unknown' | 'yes' | 'no';
   tracks: number;
+  lastCoarseSeekMs: number;
+  /** Seeks served by continuing the current GOP instead of resetting the decoder. */
+  seeksContinued: number;
+  /** Timeline updates applied without re-priming any track. */
+  reseeksSkipped: number;
 }
 
 export type MainToWorker =
@@ -53,7 +58,7 @@ export type MainToWorker =
   | { type: 'canvas'; canvas: OffscreenCanvas }
   | { type: 'resize'; width: number; height: number }
   | { type: 'timeline'; timeline: Timeline }
-  | { type: 'seek'; timeUs: number }
+  | { type: 'seek'; timeUs: number; coarse?: boolean }
   | { type: 'play' }
   | { type: 'pause' }
   | { type: 'step'; frames: number }

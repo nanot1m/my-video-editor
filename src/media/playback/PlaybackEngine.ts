@@ -1,5 +1,5 @@
 import { MediaError } from '../../util/errors';
-import { emptyTimeline, timelineDurationUs, type Timeline } from '../../timeline/model';
+import { emptyTimeline, timelineDurationUs, type Timeline, type Track } from '../../timeline/model';
 import { activeClipsAt, trackTimeToSource } from '../../timeline/mapping';
 import type { ParsedMp4 } from '../mp4/Mp4Parser';
 import type { MediaReader } from '../reader/MediaReader';
@@ -48,7 +48,10 @@ export class PlaybackEngine {
   private fpsWindow: number[] = [];
   private seekTimes: number[] = [];
   private lastSeekMs = 0;
+  private lastCoarseSeekMs = 0;
   private seekCount = 0;
+  private reseeksSkipped = 0;
+  private lastSeekCoarse = false;
 
   constructor(private readonly events: EngineEvents) {}
 
@@ -83,28 +86,64 @@ export class PlaybackEngine {
     this.render();
   }
 
+  /**
+   * Applies a timeline update. Tracks whose clip timing is unchanged keep decoding; a transform,
+   * opacity or canvas change is just a re-composite. Only tracks with timing changes are re-primed.
+   */
   setTimeline(t: Timeline): void {
+    const prev = this.timeline;
     this.timeline = t;
     while (this.players.length > t.tracks.length) this.players.pop()!.dispose();
+    const changed: number[] = [];
     t.tracks.forEach((track, i) => {
       const p = this.players[i];
-      if (p) p.setTrack(track);
-      else this.players.push(new TrackPlayer(track, (id) => this.sources.get(id), (e) => this.onPlayerError(e), PLAYER_OPTS));
+      if (p) {
+        if (!sameTiming(prev.tracks[i], track)) changed.push(i);
+        p.setTrack(track);
+      } else {
+        this.players.push(new TrackPlayer(track, (id) => this.sources.get(id), (e) => this.onPlayerError(e), PLAYER_OPTS));
+        if (track.clips.length) changed.push(i);
+      }
     });
-    this.seek(Math.min(this.currentTimeUs(), timelineDurationUs(t)));
+    const dur = timelineDurationUs(t);
+    const now = this.currentTimeUs();
+    const playing = this.state === 'playing' || this.state === 'buffering' || this.state === 'seeking';
+    if (changed.length === 0 && now <= dur && !playing) {
+      this.reseeksSkipped++;
+      this.render();
+      if (dur === 0) this.setState('idle');
+      else if (this.state === 'idle') this.setState('paused');
+      return;
+    }
+    if (playing || now > dur || dur === 0 || changed.length === this.players.length) {
+      this.seek(Math.min(now, dur));
+      return;
+    }
+    // Paused: re-prime only the tracks whose timing changed, at the current playhead.
+    this.generation++;
+    const gen = this.generation;
+    this.setState('seeking');
+    Promise.all(changed.map((i) => this.players[i]!.prime(now, gen, false))).then(() => {
+      if (gen !== this.generation) return;
+      for (const i of changed) this.players[i]!.presentHead(now);
+      this.render();
+      this.setState(now >= dur ? 'ended' : 'paused');
+    });
   }
 
   currentTimeUs(): number {
     return this.state === 'playing' ? this.clock.nowUs() : this.playheadUs;
   }
 
-  seek(timelineUs: number): void {
+  /** `coarse` shows the nearest preceding keyframe only; used while scrubbing. */
+  seek(timelineUs: number, coarse = false): void {
     const dur = timelineDurationUs(this.timeline);
     const t = Math.max(0, Math.min(dur, Math.round(timelineUs)));
     this.generation++;
     const gen = this.generation;
     this.stopRaf();
     this.playheadUs = t;
+    this.lastSeekCoarse = coarse;
     this.clock.pause();
     this.clock.setTime(t);
     const started = performance.now();
@@ -118,11 +157,15 @@ export class PlaybackEngine {
     this.setState('seeking');
     const atEnd = t >= dur;
     const primeAt = atEnd ? Math.max(0, t - 1) : t;
-    Promise.all(this.players.map((p) => p.prime(primeAt, gen))).then(() => {
+    Promise.all(this.players.map((p) => p.prime(primeAt, gen, coarse))).then(() => {
       if (gen !== this.generation) return;
-      this.lastSeekMs = performance.now() - started;
-      this.seekTimes.push(this.lastSeekMs);
-      if (this.seekTimes.length > 50) this.seekTimes.shift();
+      const ms = performance.now() - started;
+      if (coarse) this.lastCoarseSeekMs = ms;
+      else {
+        this.lastSeekMs = ms;
+        this.seekTimes.push(ms);
+        if (this.seekTimes.length > 50) this.seekTimes.shift();
+      }
       this.seekCount++;
       for (const p of this.players) p.presentHead(primeAt);
       this.render();
@@ -143,6 +186,11 @@ export class PlaybackEngine {
       return;
     }
     this.wantPlaying = true;
+    // A coarse scrub left only keyframes queued; prime exactly before the clock starts.
+    if (this.lastSeekCoarse) {
+      this.seek(this.playheadUs);
+      return;
+    }
     if (this.state === 'paused') this.startClock();
   }
 
@@ -267,7 +315,10 @@ export class PlaybackEngine {
     this.players.forEach((p, i) => {
       const track = this.timeline.tracks[i];
       const f = p.currentFrame;
-      if (f && track?.visible) layers.push({ frame: f.frame, transform: f.clip.transform });
+      if (!f || !track?.visible) return;
+      // Transforms are read from the live timeline so edits apply without re-decoding.
+      const clip = track.clips.find((c) => c.id === f.clipId);
+      if (clip) layers.push({ frame: f.frame, transform: clip.transform });
     });
     composite(this.ctx, this.canvas.width, this.canvas.height, this.timeline.canvas, layers);
   }
@@ -306,7 +357,9 @@ export class PlaybackEngine {
     let resets = 0;
     let decoded = 0;
     let preroll = 0;
+    let continued = 0;
     for (const p of this.players) {
+      continued += p.seeksContinued;
       decodedQueue += p.queued;
       decodedBytes += p.bytesEstimate();
       decodeQueue += p.decodeQueueSize;
@@ -339,6 +392,9 @@ export class PlaybackEngine {
       prerollDropped: preroll,
       hardwareAccelerated: 'unknown',
       tracks: this.players.length,
+      lastCoarseSeekMs: this.lastCoarseSeekMs,
+      seeksContinued: continued,
+      reseeksSkipped: this.reseeksSkipped,
     };
   }
 
@@ -377,4 +433,23 @@ export class PlaybackEngine {
     for (const s of this.sources.values()) s.reader.close?.();
     this.sources.clear();
   }
+}
+
+/** Equal clip ids and timing; transforms and opacity may differ. */
+function sameTiming(a: Track | undefined, b: Track): boolean {
+  if (!a || a.visible !== b.visible || a.clips.length !== b.clips.length) return false;
+  for (let i = 0; i < a.clips.length; i++) {
+    const x = a.clips[i]!;
+    const y = b.clips[i]!;
+    if (
+      x.id !== y.id ||
+      x.sourceId !== y.sourceId ||
+      x.timelineStartUs !== y.timelineStartUs ||
+      x.sourceInUs !== y.sourceInUs ||
+      x.sourceOutUs !== y.sourceOutUs ||
+      x.playbackRate !== y.playbackRate
+    )
+      return false;
+  }
+  return true;
 }

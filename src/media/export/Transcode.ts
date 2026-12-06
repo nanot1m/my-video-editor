@@ -100,7 +100,8 @@ export async function exportTranscode(
         const track = timeline.tracks[i]!;
         if (!track.visible) continue;
         const f = await players[i]!.frameAt(t, gen);
-        if (f) layers.push({ frame: f.frame, transform: f.clip.transform });
+        const clip = f && track.clips.find((c) => c.id === f.clipId);
+        if (f && clip) layers.push({ frame: f.frame, transform: clip.transform });
       }
       composite(ctx, width, height, timeline.canvas, layers);
       const frame = new VideoFrame(canvas, { timestamp: t, duration: Math.round(frameUs) });

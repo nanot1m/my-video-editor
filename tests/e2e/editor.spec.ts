@@ -161,7 +161,7 @@ test('project persists across reload and reports sources needing relink', async 
   const after = await snapshot(page);
   expect(after.clips.map((c) => c.sourceInUs)).toEqual(before.clips.map((c) => c.sourceInUs));
   // Files from <input type=file> have no persistent handle, so the source must be flagged.
-  expect(after.sources[0]!.status).toBe('missing');
+  await expect.poll(async () => (await snapshot(page)).sources[0]!.status).toBe('missing');
   const json = await page.evaluate(() => (window as unknown as { __app: import('../../src/app').App }).__app.exportProjectJson());
   const parsed = JSON.parse(json);
   expect(parsed.format).toBe('video-editor-project');

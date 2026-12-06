@@ -11,13 +11,15 @@ export interface DecodedFrame {
   timelineUs: number;
   /** Timeline time at which this frame's clip ends; the frame must not be shown past it. */
   clipEndUs: number;
-  clip: Clip;
+  clipId: string;
+  clipStartUs: number;
 }
 
 interface FeedCursor {
   clipIndex: number;
   clip: Clip;
   source: OpenSource;
+  gopStart: number;
   nextIdx: number;
   endIdx: number;
   dropBeforePts: number;
@@ -43,9 +45,14 @@ export class TrackPlayer {
   private primed = Promise.withResolvers<void>();
   private gen = 0;
   private abort = new AbortController();
+  /** Timeline time of the frame the current prime is waiting for. */
+  private primeTargetUs = -Infinity;
   feedEnded = true;
   prerollDropped = 0;
   dropped = 0;
+  seeksContinued = 0;
+  /** True after a coarse (keyframe-only) prime; playback must re-prime exactly first. */
+  coarse = false;
 
   constructor(
     private track: Track,
@@ -85,14 +92,39 @@ export class TrackPlayer {
     return n;
   }
 
-  /** Resets and starts decoding at a timeline time. Resolves once the frame for that time is queued (or the track has nothing there). */
-  prime(timelineUs: number, gen: number): Promise<void> {
-    this.cancel(gen);
-    this.primed = Promise.withResolvers<void>();
+  /**
+   * Starts decoding at a timeline time. Resolves once the frame for that time is queued (or the track
+   * has nothing there). `coarse` decodes only the preceding keyframe for fast scrubbing feedback.
+   * A forward exact seek inside the GOP already being decoded continues it instead of resetting.
+   */
+  prime(timelineUs: number, gen: number, coarse = false): Promise<void> {
     const track = this.track;
     let clipIndex = clipIndexAt(track, timelineUs);
     let clip = clipIndex >= 0 ? track.clips[clipIndex]! : undefined;
     if (clip && timelineUs >= clipEndUs(clip)) clip = undefined;
+
+    if (!coarse && clip && track.visible && this.canContinue(clip, timelineUs)) {
+      this.seeksContinued++;
+      this.coarse = false;
+      const index = this.feed!.source.parsed.index;
+      const sourceTime = clip.sourceInUs + Math.round((timelineUs - clip.timelineStartUs) * clip.playbackRate);
+      const target = index.findSampleAtPts(Math.max(clip.sourceInUs, Math.min(clip.sourceOutUs - 1, sourceTime)));
+      this.feed!.dropBeforePts = Math.max(index.ptsUs(target), clip.sourceInUs);
+      this.primeTargetUs = sourceToTimeline(clip, index.ptsUs(target));
+      this.primed = Promise.withResolvers<void>();
+      // Frames before the new target will never be shown; drop them so a full queue can't stall the pump.
+      while (this.frames.length > 1 && this.frames[0]!.timelineUs < this.primeTargetUs && this.frames[1]!.timelineUs <= this.primeTargetUs) {
+        this.frames.shift()!.frame.close();
+      }
+      const last = this.frames[this.frames.length - 1];
+      if ((last && last.timelineUs >= this.primeTargetUs) || this.feedEnded) this.primed.resolve();
+      this.demand.resolve();
+      return this.primed.promise;
+    }
+
+    this.cancel(gen);
+    this.coarse = coarse;
+    this.primed = Promise.withResolvers<void>();
     if (!clip || !track.visible) this.clearCurrent();
     if (!clip) {
       // Inside a gap: start with the next clip so playback picks it up when the clock reaches it.
@@ -103,7 +135,7 @@ export class TrackPlayer {
         this.primed.resolve();
         return this.primed.promise;
       }
-      if (!this.startFeed(clipIndex, clip, clip.sourceInUs)) return this.primed.promise;
+      if (!this.startFeed(clipIndex, clip, clip.sourceInUs, false)) return this.primed.promise;
       // Nothing is due yet, so the seek is satisfied immediately; decoding continues in the background.
       this.primed.resolve();
       void this.pump(gen);
@@ -116,9 +148,22 @@ export class TrackPlayer {
     }
     const local = timelineUs - clip.timelineStartUs;
     const sourceTime = clip.sourceInUs + Math.round(local * clip.playbackRate);
-    if (!this.startFeed(clipIndex, clip, sourceTime)) return this.primed.promise;
+    if (!this.startFeed(clipIndex, clip, sourceTime, coarse)) return this.primed.promise;
     void this.pump(gen);
     return this.primed.promise;
+  }
+
+  /** Same clip, same GOP, target not behind what's already shown: the running feed will reach it. */
+  private canContinue(clip: Clip, timelineUs: number): boolean {
+    const feed = this.feed;
+    if (!feed || this.coarse || feed.clip.id !== clip.id) return false;
+    if (feed.clip.sourceInUs !== clip.sourceInUs || feed.clip.timelineStartUs !== clip.timelineStartUs) return false;
+    const index = feed.source.parsed.index;
+    const sourceTime = clip.sourceInUs + Math.round((timelineUs - clip.timelineStartUs) * clip.playbackRate);
+    const target = index.findSampleAtPts(Math.max(clip.sourceInUs, Math.min(clip.sourceOutUs - 1, sourceTime)));
+    if (index.keyframeBefore(target) !== feed.gopStart) return false;
+    const shownUs = this.current?.timelineUs ?? -Infinity;
+    return timelineUs >= shownUs;
   }
 
   private clearCurrent(): void {
@@ -152,7 +197,7 @@ export class TrackPlayer {
       changed = true;
     }
     const cur = this.current;
-    if (cur && (now >= cur.clipEndUs || now < cur.clip.timelineStartUs)) {
+    if (cur && (now >= cur.clipEndUs || now < cur.clipStartUs)) {
       cur.frame.close();
       this.current = null;
       changed = true;
@@ -229,7 +274,7 @@ export class TrackPlayer {
     return index.decodeRangeFor(lastShown).end;
   }
 
-  private startFeed(clipIndex: number, clip: Clip, sourceTimeUs: number): boolean {
+  private startFeed(clipIndex: number, clip: Clip, sourceTimeUs: number, coarse: boolean): boolean {
     const source = this.getSource(clip.sourceId);
     if (!source) {
       this.onError(new MediaError('file-missing', `Source for clip is not open`));
@@ -240,14 +285,20 @@ export class TrackPlayer {
     const index = source.parsed.index;
     const t = Math.max(clip.sourceInUs, Math.min(clip.sourceOutUs - 1, sourceTimeUs));
     const target = index.findSampleAtPts(t);
+    const gopStart = index.keyframeBefore(target);
+    // Coarse: just the keyframe, unless it falls before the clip's in-point (then the exact frame is needed anyway).
+    const useCoarse = coarse && index.ptsUs(gopStart) >= clip.sourceInUs;
+    const shown = useCoarse ? gopStart : target;
     this.feed = {
       clipIndex,
       clip,
       source,
-      nextIdx: index.keyframeBefore(target),
-      endIdx: Math.max(index.decodeRangeFor(target).end, this.clipEndDecodeIdx(index, clip)),
-      dropBeforePts: Math.max(index.ptsUs(target), clip.sourceInUs),
+      gopStart,
+      nextIdx: gopStart,
+      endIdx: useCoarse ? gopStart : Math.max(index.decodeRangeFor(target).end, this.clipEndDecodeIdx(index, clip)),
+      dropBeforePts: Math.max(index.ptsUs(shown), clip.sourceInUs),
     };
+    this.primeTargetUs = sourceToTimeline(clip, index.ptsUs(shown));
     this.feedEnded = false;
     return true;
   }
@@ -255,8 +306,8 @@ export class TrackPlayer {
   private advanceFeed(): boolean {
     if (!this.feed) return false;
     const next = this.track.clips[this.feed.clipIndex + 1];
-    if (!next) return false;
-    return this.startFeed(this.feed.clipIndex + 1, next, next.sourceInUs);
+    if (!next || this.coarse) return false;
+    return this.startFeed(this.feed.clipIndex + 1, next, next.sourceInUs, false);
   }
 
   private inFlight(): number {
@@ -331,8 +382,9 @@ export class TrackPlayer {
       this.prerollDropped++;
       return;
     }
-    this.frames.push({ frame, timelineUs: sourceToTimeline(feed.clip, pts), clipEndUs: clipEndUs(feed.clip), clip: feed.clip });
-    this.primed.resolve();
+    const timelineUs = sourceToTimeline(feed.clip, pts);
+    this.frames.push({ frame, timelineUs, clipEndUs: clipEndUs(feed.clip), clipId: feed.clip.id, clipStartUs: feed.clip.timelineStartUs });
+    if (timelineUs >= this.primeTargetUs) this.primed.resolve();
     this.demand.resolve();
   }
 

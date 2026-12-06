@@ -24,6 +24,7 @@ root.append(createToolbar(app), middle, createTransport(app), timeline, createSt
 document.addEventListener('keydown', (e) => {
   const target = e.target as HTMLElement;
   if (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA') return;
+  if (document.querySelector('.menu')) return;
   const mod = e.metaKey || e.ctrlKey;
   const s = app.state;
   if (mod && e.key.toLowerCase() === 'z') {
