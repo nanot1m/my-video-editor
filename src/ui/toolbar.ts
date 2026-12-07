@@ -1,5 +1,5 @@
 import type { App } from '../app';
-import { CANVAS_PRESETS, timelineDurationUs } from '../timeline/model';
+import { CANVAS_PRESETS, findClip, timelineDurationUs } from '../timeline/model';
 import { button, el } from './dom';
 
 export function createToolbar(app: App): HTMLElement {
@@ -10,6 +10,7 @@ export function createToolbar(app: App): HTMLElement {
   const redo = button('Redo', () => app.redo(), { title: 'Redo (⇧⌘Z)' });
   const split = button('Split', () => app.splitAtPlayhead(), { title: 'Split at playhead (S)' });
   const del = button('Delete', () => app.deleteSelected(false), { title: 'Delete selected clip, leave a gap (⌫). Shift+⌫ ripples.' });
+  const detach = button('Detach audio', () => app.detachSelectedAudio(), { title: 'Move the clip’s audio to an audio lane (A)', id: 'detach-audio' });
   const save = button('Save', () => void app.save(), { title: 'Save project (⌘S)' });
   const exportBtn = button('Export', () => void exportVideo(app), { title: 'Export MP4' });
   const canvasBtn = button('Canvas', () => toggleCanvasMenu(app, canvasBtn), { title: 'Project canvas size and frame rate', id: 'canvas-button' });
@@ -35,6 +36,7 @@ export function createToolbar(app: App): HTMLElement {
     redo,
     split,
     del,
+    detach,
     exportBtn,
   ]);
 
@@ -45,6 +47,8 @@ export function createToolbar(app: App): HTMLElement {
     const empty = timelineDurationUs(s.timeline) === 0;
     split.disabled = empty;
     del.disabled = !s.selectedClipId;
+    const sel = s.selectedClipId ? findClip(s.timeline, s.selectedClipId) : null;
+    detach.disabled = !(sel && sel.track.kind === 'video' && sel.clip.attachedAudio && s.sources.get(sel.clip.sourceId)?.ref.audio);
     exportBtn.disabled = empty;
     save.textContent = s.dirty ? 'Save •' : 'Save';
     canvasBtn.textContent = `${s.timeline.canvas.width}×${s.timeline.canvas.height} @ ${s.timeline.canvas.fps} ▾`;

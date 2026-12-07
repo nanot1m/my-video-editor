@@ -6,13 +6,15 @@ export const FIXTURE_DIR = join(process.cwd(), 'fixtures');
 export interface Snapshot {
   playback: string;
   playheadUs: number;
-  clips: Array<{ id: string; timelineStartUs: number; sourceInUs: number; sourceOutUs: number; track: number }>;
+  clips: Array<{ id: string; timelineStartUs: number; sourceInUs: number; sourceOutUs: number; track: number; groupId?: string; gain: number; attachedAudio?: boolean }>;
   tracks: number;
   canvas: { width: number; height: number; fps: number };
   durationUs: number;
   notice: string | null;
   metrics: Record<string, number | string> | null;
-  sources: Array<{ id: string; status: string; durationUs: number }>;
+  sources: Array<{ id: string; status: string; durationUs: number; hasAudio: boolean; peaks: number }>;
+  trackKinds: string[];
+  audioState: string;
 }
 
 export async function snapshot(page: Page): Promise<Snapshot> {
@@ -25,13 +27,15 @@ export async function snapshot(page: Page): Promise<Snapshot> {
     return {
       playback: s.playback,
       playheadUs: s.playheadUs,
-      clips: clips.map((c) => ({ id: c.id, timelineStartUs: c.timelineStartUs, sourceInUs: c.sourceInUs, sourceOutUs: c.sourceOutUs, track: c.track })),
+      clips: clips.map((c) => ({ id: c.id, timelineStartUs: c.timelineStartUs, sourceInUs: c.sourceInUs, sourceOutUs: c.sourceOutUs, track: c.track, ...(c.groupId ? { groupId: c.groupId } : {}), gain: c.gain, ...(c.attachedAudio !== undefined ? { attachedAudio: c.attachedAudio } : {}) })),
       tracks: s.timeline.tracks.length,
       canvas: s.timeline.canvas,
       durationUs,
       notice: s.notice,
       metrics: s.metrics as unknown as Record<string, number | string> | null,
-      sources: [...s.sources.values()].map((x) => ({ id: x.ref.id, status: x.status, durationUs: x.ref.durationUs })),
+      sources: [...s.sources.values()].map((x) => ({ id: x.ref.id, status: x.status, durationUs: x.ref.durationUs, hasAudio: !!x.ref.audio, peaks: x.peaks?.data.length ?? 0 })),
+      trackKinds: s.timeline.tracks.map((t) => t.kind),
+      audioState: app.audio.contextState,
     };
   });
 }

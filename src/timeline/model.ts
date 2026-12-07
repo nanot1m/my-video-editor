@@ -15,12 +15,24 @@ export interface Clip {
   sourceOutUs: number;
   playbackRate: number;
   transform: Transform;
+  /** Clips sharing a groupId are edited together unless unlinked. */
+  groupId?: string;
+  /** Linear gain for the clip's audio (attached or on an audio lane). */
+  gain: number;
+  /** Video clips play their source's audio while this is true; detaching moves it to an audio lane. */
+  attachedAudio?: boolean;
 }
+
+export type TrackKind = 'video' | 'audio';
 
 export interface Track {
   id: string;
   name: string;
+  kind: TrackKind;
   visible: boolean;
+  muted: boolean;
+  /** Linear track volume, 0–2. */
+  volume: number;
   /** Sorted by start, non-overlapping. Gaps are allowed. */
   clips: Clip[];
 }
@@ -37,6 +49,13 @@ export interface Timeline {
   canvas: CanvasSettings;
 }
 
+export interface SourceAudioRef {
+  codec: string;
+  sampleRate: number;
+  channels: number;
+  durationUs: number;
+}
+
 export interface SourceRef {
   id: string;
   name: string;
@@ -46,6 +65,9 @@ export interface SourceRef {
   width: number;
   height: number;
   codec: string;
+  audio?: SourceAudioRef;
+  /** The container has audio even if none of it is decodable here. */
+  hasAudio?: boolean;
 }
 
 export const MAX_TRACKS = 4;
@@ -59,11 +81,22 @@ export const CANVAS_PRESETS: Array<{ label: string; width: number; height: numbe
 ];
 
 export function emptyTimeline(canvas: CanvasSettings = { width: 1920, height: 1080, fps: 30 }): Timeline {
-  return { tracks: [newTrack('V1')], canvas };
+  return { tracks: [newTrack('V1', 'video'), newTrack('A1', 'audio')], canvas };
 }
 
-export function newTrack(name: string): Track {
-  return { id: newId(), name, visible: true, clips: [] };
+export function newTrack(name: string, kind: TrackKind): Track {
+  return { id: newId(), name, kind, visible: true, muted: false, volume: 1, clips: [] };
+}
+
+export function tracksOfKind(t: Timeline, kind: TrackKind): Array<{ track: Track; index: number }> {
+  return t.tracks.map((track, index) => ({ track, index })).filter((x) => x.track.kind === kind);
+}
+
+export function groupMembers(t: Timeline, clipId: string): Clip[] {
+  const f = findClip(t, clipId);
+  if (!f) return [];
+  if (!f.clip.groupId) return [f.clip];
+  return allClips(t).filter((c) => c.groupId === f.clip.groupId);
 }
 
 export function clipDurationUs(c: Clip): number {

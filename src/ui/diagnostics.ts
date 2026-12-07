@@ -21,6 +21,7 @@ export function createDiagnostics(app: App): HTMLElement {
     ['Coarse seek last', `${m.lastCoarseSeekMs.toFixed(1)} ms`],
     ['Seeks continued in GOP', String(m.seeksContinued)],
     ['Edits without re-seek', String(m.reseeksSkipped)],
+    ['Audio tracks / lead', `${m.audioTracks} / ${(m.audioLeadUs / 1000).toFixed(0)} ms`],
     ['Decoder resets', String(m.decoderResets)],
     ['JS buffers (est.)', formatBytes(m.jsBufferBytesEstimate)],
     ['Sample index', formatBytes(m.indexBytes)],

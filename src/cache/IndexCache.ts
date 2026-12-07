@@ -1,4 +1,4 @@
-import type { ParsedMp4, VideoCodecConfig } from '../media/mp4/Mp4Parser';
+import type { AudioCodecConfig, ParsedAudio, ParsedMp4, VideoCodecConfig } from '../media/mp4/Mp4Parser';
 import { SampleIndex, type SampleIndexData } from '../media/mp4/SampleIndex';
 import { MediaError } from '../util/errors';
 
@@ -8,7 +8,7 @@ export interface SourceSignature {
   lastModified: number;
 }
 
-export const CACHE_VERSION = 1;
+export const CACHE_VERSION = 3;
 const ROOT = 'vidcache';
 const MAX_ENTRIES = 64;
 
@@ -24,7 +24,65 @@ interface Header {
   hasAudio: boolean;
   codec: Omit<VideoCodecConfig, 'description'> & { descriptionLength: number };
   ptsShift: number;
-  sections: Array<{ name: keyof SampleIndexData | 'description'; kind: 'f64' | 'u32' | 'u8'; length: number }>;
+  sections: Section[];
+  audio?: {
+    trackId: number;
+    timescale: number;
+    durationUs: number;
+    ptsShift: number;
+    codec: Omit<AudioCodecConfig, 'description'>;
+    sections: Section[];
+  };
+}
+
+interface Section {
+  name: keyof SampleIndexData | 'description';
+  kind: 'f64' | 'u32' | 'u8';
+  length: number;
+}
+
+function indexSections(d: SampleIndexData, description: Uint8Array): { sections: Section[]; payloads: Uint8Array[] } {
+  const u8 = (a: ArrayBufferView) => new Uint8Array(a.buffer, a.byteOffset, a.byteLength);
+  return {
+    sections: [
+      { name: 'description', kind: 'u8', length: description.length },
+      { name: 'offsets', kind: 'f64', length: d.offsets.length },
+      { name: 'sizes', kind: 'u32', length: d.sizes.length },
+      { name: 'dts', kind: 'f64', length: d.dts.length },
+      { name: 'cts', kind: 'f64', length: d.cts.length },
+      { name: 'durations', kind: 'u32', length: d.durations.length },
+      { name: 'keyframes', kind: 'u32', length: d.keyframes.length },
+      { name: 'ptsOrder', kind: 'u32', length: d.ptsOrder.length },
+    ],
+    payloads: [description, u8(d.offsets), u8(d.sizes), u8(d.dts), u8(d.cts), u8(d.durations), u8(d.keyframes), u8(d.ptsOrder)],
+  };
+}
+
+function readSections(buf: ArrayBuffer, pos: number, sections: Section[]): { arrays: Record<string, Float64Array | Uint32Array | Uint8Array>; pos: number } {
+  const arrays: Record<string, Float64Array | Uint32Array | Uint8Array> = {};
+  for (const sec of sections) {
+    pos = align8(pos);
+    const bytes = sec.length * (sec.kind === 'u8' ? 1 : sec.kind === 'u32' ? 4 : 8);
+    if (pos + bytes > buf.byteLength) throw new MediaError('cache-corrupt', 'Truncated index');
+    const copy = buf.slice(pos, pos + bytes);
+    arrays[sec.name] = sec.kind === 'f64' ? new Float64Array(copy) : sec.kind === 'u32' ? new Uint32Array(copy) : new Uint8Array(copy);
+    pos += bytes;
+  }
+  return { arrays, pos };
+}
+
+function toIndexData(arrays: Record<string, Float64Array | Uint32Array | Uint8Array>, timescale: number, ptsShift: number): SampleIndexData {
+  return {
+    timescale,
+    ptsShift,
+    offsets: arrays.offsets as Float64Array,
+    sizes: arrays.sizes as Uint32Array,
+    dts: arrays.dts as Float64Array,
+    cts: arrays.cts as Float64Array,
+    durations: arrays.durations as Uint32Array,
+    keyframes: arrays.keyframes as Uint32Array,
+    ptsOrder: arrays.ptsOrder as Uint32Array,
+  };
 }
 
 export function cacheKey(sig: SourceSignature): string {
@@ -48,6 +106,8 @@ export function serializeIndex(sig: SourceSignature, parsed: ParsedMp4): ArrayBu
   const d = parsed.index.data;
   const desc = parsed.codec.description ?? new Uint8Array(0);
   const { description: _omit, ...codecRest } = parsed.codec;
+  const video = indexSections(d, desc);
+  const audio = parsed.audio ? indexSections(parsed.audio.index.data, parsed.audio.codec.description ?? new Uint8Array(0)) : null;
   const header: Header = {
     version: CACHE_VERSION,
     sig,
@@ -60,28 +120,21 @@ export function serializeIndex(sig: SourceSignature, parsed: ParsedMp4): ArrayBu
     hasAudio: parsed.hasAudio,
     codec: { ...codecRest, descriptionLength: desc.length },
     ptsShift: d.ptsShift,
-    sections: [
-      { name: 'description', kind: 'u8', length: desc.length },
-      { name: 'offsets', kind: 'f64', length: d.offsets.length },
-      { name: 'sizes', kind: 'u32', length: d.sizes.length },
-      { name: 'dts', kind: 'f64', length: d.dts.length },
-      { name: 'cts', kind: 'f64', length: d.cts.length },
-      { name: 'durations', kind: 'u32', length: d.durations.length },
-      { name: 'keyframes', kind: 'u32', length: d.keyframes.length },
-      { name: 'ptsOrder', kind: 'u32', length: d.ptsOrder.length },
-    ],
+    sections: video.sections,
   };
+  if (parsed.audio && audio) {
+    const { description: _a, ...audioCodec } = parsed.audio.codec;
+    header.audio = {
+      trackId: parsed.audio.trackId,
+      timescale: parsed.audio.timescale,
+      durationUs: parsed.audio.durationUs,
+      ptsShift: parsed.audio.index.data.ptsShift,
+      codec: audioCodec,
+      sections: audio.sections,
+    };
+  }
   const headerBytes = new TextEncoder().encode(JSON.stringify(header));
-  const payloads: Uint8Array[] = [
-    desc,
-    new Uint8Array(d.offsets.buffer, d.offsets.byteOffset, d.offsets.byteLength),
-    new Uint8Array(d.sizes.buffer, d.sizes.byteOffset, d.sizes.byteLength),
-    new Uint8Array(d.dts.buffer, d.dts.byteOffset, d.dts.byteLength),
-    new Uint8Array(d.cts.buffer, d.cts.byteOffset, d.cts.byteLength),
-    new Uint8Array(d.durations.buffer, d.durations.byteOffset, d.durations.byteLength),
-    new Uint8Array(d.keyframes.buffer, d.keyframes.byteOffset, d.keyframes.byteLength),
-    new Uint8Array(d.ptsOrder.buffer, d.ptsOrder.byteOffset, d.ptsOrder.byteLength),
-  ];
+  const payloads: Uint8Array[] = [...video.payloads, ...(audio?.payloads ?? [])];
   let total = 8 + headerBytes.length;
   for (const p of payloads) total = align8(total) + p.byteLength;
   const out = new Uint8Array(total);
@@ -109,31 +162,25 @@ export function deserializeIndex(buf: ArrayBuffer, expected: SourceSignature): P
   if (s.size !== expected.size || s.lastModified !== expected.lastModified || s.name !== expected.name) {
     throw new MediaError('cache-corrupt', 'Index does not match source file');
   }
-  let pos = 8 + hlen;
-  const arrays: Record<string, Float64Array | Uint32Array | Uint8Array> = {};
-  for (const sec of header.sections) {
-    pos = align8(pos);
-    const bytes = sec.length * (sec.kind === 'u8' ? 1 : sec.kind === 'u32' ? 4 : 8);
-    if (pos + bytes > buf.byteLength) throw new MediaError('cache-corrupt', 'Truncated index');
-    const copy = buf.slice(pos, pos + bytes);
-    arrays[sec.name] = sec.kind === 'f64' ? new Float64Array(copy) : sec.kind === 'u32' ? new Uint32Array(copy) : new Uint8Array(copy);
-    pos += bytes;
-  }
-  const data: SampleIndexData = {
-    timescale: header.timescale,
-    ptsShift: header.ptsShift,
-    offsets: arrays.offsets as Float64Array,
-    sizes: arrays.sizes as Uint32Array,
-    dts: arrays.dts as Float64Array,
-    cts: arrays.cts as Float64Array,
-    durations: arrays.durations as Uint32Array,
-    keyframes: arrays.keyframes as Uint32Array,
-    ptsOrder: arrays.ptsOrder as Uint32Array,
-  };
+  const video = readSections(buf, 8 + hlen, header.sections);
+  const arrays = video.arrays;
+  const data = toIndexData(arrays, header.timescale, header.ptsShift);
   if (data.sizes.length !== header.nbSamples) throw new MediaError('cache-corrupt', 'Sample count mismatch');
   const { descriptionLength, ...codecRest } = header.codec;
   const description = descriptionLength > 0 ? (arrays.description as Uint8Array) : undefined;
-  return {
+  let audio: ParsedAudio | undefined;
+  if (header.audio) {
+    const a = readSections(buf, video.pos, header.audio.sections).arrays;
+    const adesc = a.description as Uint8Array;
+    audio = {
+      trackId: header.audio.trackId,
+      timescale: header.audio.timescale,
+      durationUs: header.audio.durationUs,
+      codec: { ...header.audio.codec, description: adesc.length > 0 ? adesc : undefined },
+      index: new SampleIndex(toIndexData(a, header.audio.timescale, header.audio.ptsShift)),
+    };
+  }
+  const result: ParsedMp4 = {
     trackId: header.trackId,
     timescale: header.timescale,
     movieTimescale: header.movieTimescale,
@@ -145,6 +192,8 @@ export function deserializeIndex(buf: ArrayBuffer, expected: SourceSignature): P
     bytesReadForMetadata: 0,
     hasAudio: header.hasAudio,
   };
+  if (audio) result.audio = audio;
+  return result;
 }
 
 export async function loadCachedIndex(sig: SourceSignature): Promise<ParsedMp4 | null> {

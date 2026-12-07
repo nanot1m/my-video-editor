@@ -88,7 +88,7 @@ export function createPreview(app: App): HTMLElement {
     octx.clearRect(0, 0, cssW, cssH);
     const s = app.state;
     const f = frame();
-    const active = activeClipsAt(s.timeline, s.playheadUs);
+    const active = activeClipsAt(s.timeline, hitTimeUs());
     for (const a of active) {
       const t = a.clip.transform;
       const sel = a.clip.id === s.selectedClipId;
@@ -117,9 +117,15 @@ export function createPreview(app: App): HTMLElement {
     return null;
   }
 
+  /** At the timeline's end the last frame is still shown, so hit-test just inside it. */
+  function hitTimeUs(): number {
+    const dur = timelineDurationUs(app.state.timeline);
+    return Math.min(app.state.playheadUs, Math.max(0, dur - 1));
+  }
+
   function hitClip(x: number, y: number): Clip | null {
     const p = toProject(x, y);
-    const active = activeClipsAt(app.state.timeline, app.state.playheadUs);
+    const active = activeClipsAt(app.state.timeline, hitTimeUs());
     for (let i = active.length - 1; i >= 0; i--) {
       const t = active[i]!.clip.transform;
       if (p.x >= t.x && p.x <= t.x + t.width && p.y >= t.y && p.y <= t.y + t.height) return active[i]!.clip;

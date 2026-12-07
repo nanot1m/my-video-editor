@@ -31,7 +31,14 @@ export function createSourcesPanel(app: App): HTMLElement {
             render();
           });
         }
-        const meta = src.status === 'ready' ? `${src.ref.width}×${src.ref.height} · ${formatTimecode(src.ref.durationUs)} · ${formatBytes(src.ref.size)}` : (src.message ?? src.status);
+        const audioNote = !src.ref.audio
+          ? src.ref.hasAudio
+            ? ' · audio codec unsupported'
+            : ' · no audio'
+          : src.peaks && !src.peaks.data.some((v) => v > 0)
+            ? ' · silent audio'
+            : ` · ${src.ref.audio.codec === 'mp3' ? 'MP3' : 'AAC'}`;
+        const meta = src.status === 'ready' ? `${src.ref.width}×${src.ref.height} · ${formatTimecode(src.ref.durationUs)} · ${formatBytes(src.ref.size)}${audioNote}` : (src.message ?? src.status);
         const item = el('div', { class: `bin-item ${src.status}`, title: 'Drag onto a track, or double-click to add at the playhead' }, [
           canvas,
           el('div', { class: 'bin-text' }, [el('div', { class: 'bin-name', text: src.ref.name }), el('div', { class: 'bin-meta', text: meta })]),

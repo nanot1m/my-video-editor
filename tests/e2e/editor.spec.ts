@@ -10,7 +10,7 @@ for (const fixture of ['short-bframes.mp4', 'moov-at-end.mp4', 'short-baseline.m
     await importFixture(page, fixture);
 
     const s0 = await snapshot(page);
-    expect(s0.clips.length).toBe(1);
+    expect(s0.clips.filter((c) => c.track === 0).length).toBe(1);
     expect(s0.durationUs).toBeGreaterThan(5_000_000);
     expect(s0.notice).toMatch(/(640x360|1920x1080) avc1/);
 
@@ -96,21 +96,22 @@ test('split, delete and trim edit metadata only and play across the boundary', a
   await seekAndSettle(page, 4_000_000);
   await page.keyboard.press('s');
   let s = await snapshot(page);
-  expect(s.clips.length).toBe(3);
-  expect(s.clips[1]!.sourceInUs).toBe(2_000_000);
-  expect(s.clips[1]!.sourceOutUs).toBe(4_000_000);
+  const v = () => s.clips.filter((c) => c.track === 0);
+  expect(v().length).toBe(3);
+  expect(v()[1]!.sourceInUs).toBe(2_000_000);
+  expect(v()[1]!.sourceOutUs).toBe(4_000_000);
 
   // Frame at timeline 3s before deletion is source 3s.
   await seekAndSettle(page, 3_000_000);
   const before = await captureFrame(page);
 
-  await page.evaluate((id) => (window as unknown as { __app: import('../../src/app').App }).__app.selectClip(id), s.clips[1]!.id);
+  await page.evaluate((id) => (window as unknown as { __app: import('../../src/app').App }).__app.selectClip(id), v()[1]!.id);
   await page.keyboard.press('Shift+Delete');
   s = await snapshot(page);
-  expect(s.clips.length).toBe(2);
+  expect(v().length).toBe(2);
   expect(s.durationUs).toBe(full - 2_000_000);
-  expect(s.clips[1]!.timelineStartUs).toBe(2_000_000);
-  expect(s.clips[1]!.sourceInUs).toBe(4_000_000);
+  expect(v()[1]!.timelineStartUs).toBe(2_000_000);
+  expect(v()[1]!.sourceInUs).toBe(4_000_000);
 
   // Timeline 3s now shows source 5s, which must differ from source 3s.
   await seekAndSettle(page, 3_000_000);
@@ -118,11 +119,11 @@ test('split, delete and trim edit metadata only and play across the boundary', a
   expect(frameDiff(before, after)).toBeGreaterThan(0.005);
   // And timeline 2s (source 4s) should match what source 4s looked like originally.
   await page.keyboard.press('Meta+z');
-  await expect.poll(async () => (await snapshot(page)).clips.length).toBe(3);
+  await expect.poll(async () => (await snapshot(page)).clips.filter((c) => c.track === 0).length).toBe(3);
   await seekAndSettle(page, 4_000_000);
   const src4 = await captureFrame(page);
   await page.keyboard.press('Meta+Shift+z');
-  await expect.poll(async () => (await snapshot(page)).clips.length).toBe(2);
+  await expect.poll(async () => (await snapshot(page)).clips.filter((c) => c.track === 0).length).toBe(2);
   await seekAndSettle(page, 2_000_000);
   expect(frameDiff(src4, await captureFrame(page))).toBeLessThan(0.001);
 
@@ -141,11 +142,11 @@ test('split, delete and trim edit metadata only and play across the boundary', a
     const app = (window as unknown as { __app: import('../../src/app').App }).__app;
     app.beginGesture();
     app.trimPreview(id, 'out', 1_000_000);
-  }, s.clips[0]!.id);
+  }, v()[0]!.id);
   s = await snapshot(page);
-  expect(s.clips[0]!.sourceOutUs).toBe(1_000_000);
+  expect(v()[0]!.sourceOutUs).toBe(1_000_000);
   // Trimming no longer ripples: the second clip keeps its position and a gap opens.
-  expect(s.clips[1]!.timelineStartUs).toBe(2_000_000);
+  expect(v()[1]!.timelineStartUs).toBe(2_000_000);
 });
 
 test('project persists across reload and reports sources needing relink', async ({ page }) => {
@@ -208,7 +209,7 @@ test('exports a stream-copy MP4 to OPFS that re-imports and plays', async ({ pag
     return { ...r, size: file.size };
   });
   expect(result.bytes).toBe(result.size);
-  expect(result.warnings).toEqual(['Audio tracks were not exported.']);
+  expect(result.warnings).toEqual([]);
 
   await page.evaluate(() => (window as unknown as { __app: import('../../src/app').App }).__app.newProject());
   await page.evaluate(async () => {
@@ -221,6 +222,7 @@ test('exports a stream-copy MP4 to OPFS that re-imports and plays', async ({ pag
   const s = await snapshot(page);
   expect(s.durationUs).toBe(2_000_000);
   expect(s.notice).toMatch(/60 frames/);
+  expect(s.sources[0]!.hasAudio).toBe(true);
   await seekAndSettle(page, 1_500_000);
   expect((await captureFrame(page)).mean).toBeGreaterThan(10);
   await seekAndSettle(page, 0);

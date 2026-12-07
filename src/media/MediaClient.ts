@@ -18,6 +18,10 @@ export interface MediaClientEvents {
   time: (timeUs: number) => void;
   metrics: (m: Metrics) => void;
   error: (code: MediaErrorCode, message: string) => void;
+  audioStart: (atUs: number) => void;
+  audioStop: () => void;
+  audioPcm: (trackIndex: number, timelineUs: number, sampleRate: number, channels: number, data: Float32Array, gain: number) => void;
+  peaks: (sourceId: string, binsPerSecond: number, peaks: Int8Array | null) => void;
 }
 
 /** Main-thread handle to the media worker. All media work happens on the other side. */
@@ -33,6 +37,10 @@ export class MediaClient {
     time: new Set(),
     metrics: new Set(),
     error: new Set(),
+    audioStart: new Set(),
+    audioStop: new Set(),
+    audioPcm: new Set(),
+    peaks: new Set(),
   };
 
   constructor() {
@@ -122,6 +130,14 @@ export class MediaClient {
     this.send({ type: 'clear-cache' });
   }
 
+  postAudioClock(mediaUs: number, sentAt: number): void {
+    this.send({ type: 'audio-clock', mediaUs, sentAt });
+  }
+
+  requestPeaks(sourceId: string): void {
+    this.send({ type: 'peaks', sourceId });
+  }
+
   private handle(msg: WorkerToMain): void {
     switch (msg.type) {
       case 'opened': {
@@ -147,6 +163,18 @@ export class MediaClient {
         break;
       case 'error':
         this.emit('error', msg.code, msg.message);
+        break;
+      case 'audio-start':
+        this.emit('audioStart', msg.atUs);
+        break;
+      case 'audio-stop':
+        this.emit('audioStop');
+        break;
+      case 'audio-pcm':
+        this.emit('audioPcm', msg.trackIndex, msg.timelineUs, msg.sampleRate, msg.channels, msg.data, msg.gain);
+        break;
+      case 'peaks':
+        this.emit('peaks', msg.sourceId, msg.binsPerSecond, msg.peaks);
         break;
       case 'thumbnail': {
         const p = this.thumbs.get(msg.requestId);

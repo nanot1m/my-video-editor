@@ -1,4 +1,5 @@
 import { MediaClient, type OpenedSource } from './media/MediaClient';
+import { AudioOutput } from './media/AudioOutput';
 import type { Metrics, PlaybackState } from './media/worker/protocol';
 import { History } from './timeline/history';
 import {
@@ -12,7 +13,10 @@ import {
   type Transform,
 } from './timeline/model';
 import {
-  addClip,
+  attachMissingAudio,
+  addSourceClips,
+  detachAudio,
+  setClipAudio,
   addTrack,
   deleteClip,
   deleteRange,
@@ -20,13 +24,16 @@ import {
   removeTrack,
   rippleDeleteClip,
   setCanvas,
+  setClipGain,
+  setTrackMuted,
   setTrackVisible,
+  setTrackVolume,
   setTransform,
   splitAt,
   trimClip,
   type TrimEdge,
 } from './timeline/ops';
-import { activeClipsAt } from './timeline/mapping';
+import type { TrackKind } from './timeline/model';
 import {
   fromPortable,
   getMeta,
@@ -51,6 +58,8 @@ export interface LoadedSource {
   file?: File;
   keyframePtsUs?: Float64Array;
   message?: string;
+  /** Waveform peaks (0..127 per bin) once computed. */
+  peaks?: { binsPerSecond: number; data: Int8Array };
 }
 
 export interface AppState {
@@ -72,6 +81,7 @@ type Listener = (s: AppState) => void;
 
 export class App {
   readonly media = new MediaClient();
+  readonly audio = new AudioOutput((mediaUs, sentAt) => this.media.postAudioClock(mediaUs, sentAt));
   private history = new History<Timeline>(emptyTimeline());
   private listeners = new Set<Listener>();
   private saveTimer: ReturnType<typeof setTimeout> | null = null;
@@ -96,7 +106,19 @@ export class App {
     this.media.on('time', (timeUs) => this.update({ playheadUs: timeUs }));
     this.media.on('metrics', (metrics) => this.update({ metrics }));
     this.media.on('error', (code, message) => this.notify(`${code}: ${message}`));
+    this.media.on('audioStart', (atUs) => this.audio.start(atUs));
+    this.audio.onStateChange = () => this.update({});
+    this.media.on('audioStop', () => this.audio.stop());
+    this.media.on('audioPcm', (track, timelineUs, rate, channels, data, gain) => this.audio.schedule(track, timelineUs, rate, channels, data, gain));
+    this.media.on('peaks', (sourceId, binsPerSecond, peaks) => {
+      const src = this.state.sources.get(sourceId);
+      if (!src || !peaks) return;
+      const sources = new Map(this.state.sources);
+      sources.set(sourceId, { ...src, peaks: { binsPerSecond, data: peaks } });
+      this.update({ sources });
+    });
     this.media.setTimeline(this.state.timeline);
+    this.audio.setTimeline(this.state.timeline);
   }
 
   subscribe(l: Listener): () => void {
@@ -132,6 +154,7 @@ export class App {
       const opened = await this.media.open(id, file);
       this.applyOpened(id, opened);
       if (handle) void saveHandle(id, handle);
+      if (opened.info.audio) this.media.requestPeaks(id);
       if (place) {
         const track = place === 'auto' ? this.state.selectedTrack : place.track;
         this.addSourceToTrack(id, track, place === 'auto' ? undefined : place.atUs);
@@ -159,8 +182,13 @@ export class App {
     if (timelineDurationUs(t) === 0 && src.ref.width > 0) {
       t = setCanvas(t, { width: src.ref.width, height: src.ref.height, fps: t.canvas.fps });
     }
-    const trackIndex = Math.max(0, Math.min(t.tracks.length - 1, track));
-    const next = addClip(t, trackIndex, sourceId, src.ref.durationUs, { width: src.ref.width, height: src.ref.height }, atUs);
+    let trackIndex = Math.max(0, Math.min(t.tracks.length - 1, track));
+    // Dropping a video source on an audio lane adds just its audio; a source without audio needs a video lane.
+    if (t.tracks[trackIndex]!.kind === 'audio' && !src.ref.audio) {
+      trackIndex = t.tracks.findIndex((tr) => tr.kind === 'video');
+      if (trackIndex < 0) return;
+    }
+    const next = addSourceClips(t, trackIndex, src.ref, atUs);
     if (next === t) {
       this.notify('No room on that track at this position');
       return;
@@ -183,8 +211,15 @@ export class App {
       size: opened.info.size,
       lastModified: opened.info.lastModified,
     };
+    if (opened.info.audio) ref.audio = opened.info.audio;
+    else delete ref.audio;
+    ref.hasAudio = opened.info.hasAudio;
     sources.set(id, { ...prev, ref, status: 'ready', keyframePtsUs: opened.keyframePtsUs });
     this.update({ sources });
+    if (ref.audio) {
+      const attached = attachMissingAudio(this.state.timeline, ref);
+      if (attached !== this.state.timeline) this.commit(attached);
+    }
   }
 
   async openWithPicker(place: 'auto' | null = 'auto'): Promise<void> {
@@ -217,6 +252,7 @@ export class App {
       this.applyOpened(sourceId, opened);
       if (handle) void saveHandle(sourceId, handle);
       if (changed) this.notify(`${file.name} changed on disk since the project was saved; re-indexed.`);
+      if (opened.info.audio) this.media.requestPeaks(sourceId);
       this.media.setTimeline(this.state.timeline);
     } catch (e) {
       const s = new Map(this.state.sources);
@@ -275,13 +311,18 @@ export class App {
       playheadUs: Math.min(this.state.playheadUs, dur),
     });
     this.media.setTimeline(t);
+    this.audio.setTimeline(t);
     this.scheduleSave();
   }
 
+  /** Alt held during an edit affects only the clip under the pointer, not its linked partner. */
+  linked = true;
+
   splitAtPlayhead(): void {
     const sel = this.state.selectedClipId;
-    const under = sel ? activeClipsAt(this.state.timeline, this.state.playheadUs).some((a) => a.clip.id === sel) : false;
-    const t = splitAt(this.state.timeline, this.state.playheadUs, under ? sel! : undefined);
+    const f = sel ? findClip(this.state.timeline, sel) : null;
+    const under = f ? this.state.playheadUs > f.clip.timelineStartUs && this.state.playheadUs < f.clip.timelineStartUs + (f.clip.sourceOutUs - f.clip.sourceInUs) / f.clip.playbackRate : false;
+    const t = splitAt(this.state.timeline, this.state.playheadUs, under ? sel! : undefined, this.linked);
     if (t === this.state.timeline) return;
     this.commit(t);
   }
@@ -289,28 +330,65 @@ export class App {
   deleteSelected(ripple = false): void {
     if (!this.state.selectedClipId) return;
     const op = ripple ? rippleDeleteClip : deleteClip;
-    this.commit(op(this.state.timeline, this.state.selectedClipId));
+    this.commit(op(this.state.timeline, this.state.selectedClipId, this.linked));
+  }
+
+  /** Moves the selected video clip's audio to an audio lane as an independent clip. */
+  detachSelectedAudio(): void {
+    const id = this.state.selectedClipId;
+    const f = id ? findClip(this.state.timeline, id) : null;
+    const src = f && this.state.sources.get(f.clip.sourceId);
+    if (!f || !src) return;
+    const next = detachAudio(this.state.timeline, f.clip.id, src.ref);
+    if (next === this.state.timeline) {
+      this.notify('Nothing to detach: the clip has no attached audio or no audio lane has room.');
+      return;
+    }
+    this.commit(next);
+  }
+
+  toggleClipAudio(clipId: string): void {
+    const f = findClip(this.state.timeline, clipId);
+    if (!f) return;
+    this.commit(setClipAudio(this.state.timeline, clipId, !f.clip.attachedAudio));
+  }
+
+  toggleTrackMuted(index: number): void {
+    const track = this.state.timeline.tracks[index];
+    if (track) this.commit(setTrackMuted(this.state.timeline, index, !track.muted));
+  }
+
+  setTrackVolume(index: number, volume: number): void {
+    this.preview(setTrackVolume(this.state.timeline, index, volume));
+  }
+
+  setClipGain(clipId: string, gain: number): void {
+    this.preview(setClipGain(this.state.timeline, clipId, gain));
   }
 
   deleteRange(startUs: number, endUs: number): void {
     this.commit(deleteRange(this.state.timeline, startUs, endUs));
   }
 
-  addTrack(): void {
-    const t = addTrack(this.state.timeline);
+  addTrack(kind: TrackKind = 'video'): void {
+    const t = addTrack(this.state.timeline, kind);
     if (t === this.state.timeline) {
-      this.notify('Maximum of 4 tracks');
+      this.notify(`Maximum of 4 ${kind} tracks`);
       return;
     }
+    const prev = this.state.timeline;
     this.commit(t);
-    this.update({ selectedTrack: t.tracks.length - 1 });
+    const added = t.tracks.findIndex((tr) => !prev.tracks.some((o) => o.id === tr.id));
+    this.update({ selectedTrack: added >= 0 ? added : this.state.selectedTrack });
   }
 
   removeTrack(index: number): void {
     const track = this.state.timeline.tracks[index];
     if (!track) return;
     if (track.clips.length && !confirm(`Remove track ${track.name} and its ${track.clips.length} clip(s)?`)) return;
-    this.commit(removeTrack(this.state.timeline, index));
+    const next = removeTrack(this.state.timeline, index);
+    if (next === this.state.timeline) this.notify('The last track of a kind cannot be removed');
+    this.commit(next);
   }
 
   toggleTrackVisible(index: number): void {
@@ -342,11 +420,12 @@ export class App {
     const f = findClip(this.state.timeline, clipId);
     const src = f && this.state.sources.get(f.clip.sourceId);
     if (!f || !src) return;
-    this.preview(trimClip(this.state.timeline, clipId, edge, newTimelineUs, src.ref.durationUs));
+    const limit = f.track.kind === 'audio' ? (src.ref.audio?.durationUs ?? src.ref.durationUs) : src.ref.durationUs;
+    this.preview(trimClip(this.state.timeline, clipId, edge, newTimelineUs, limit, this.linked));
   }
 
   movePreview(clipId: string, toTrack: number, newStartUs: number): void {
-    this.preview(moveClip(this.state.timeline, clipId, toTrack, newStartUs));
+    this.preview(moveClip(this.state.timeline, clipId, toTrack, newStartUs, this.linked));
   }
 
   transformPreview(clipId: string, transform: Transform): void {
@@ -402,7 +481,15 @@ export class App {
 
   togglePlay(): void {
     if (this.state.playback === 'playing' || this.state.playback === 'buffering') this.media.pause();
-    else this.media.play();
+    else {
+      void this.audio.unlock();
+      this.media.play();
+    }
+  }
+
+  /** User-gesture handler for the "enable audio" affordance. */
+  enableAudio(): void {
+    void this.audio.unlock().then(() => this.update({}));
   }
 
   step(frames: number): void {

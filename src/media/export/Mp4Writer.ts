@@ -1,4 +1,4 @@
-import type { VideoCodecConfig } from '../mp4/Mp4Parser';
+import type { AudioCodecConfig, VideoCodecConfig } from '../mp4/Mp4Parser';
 import { BoxWriter } from './BoxWriter';
 
 export interface OutSample {
@@ -10,15 +10,19 @@ export interface OutSample {
   sync: boolean;
 }
 
+export type OutTrack =
+  | { kind: 'video'; codec: VideoCodecConfig; timescale: number; samples: OutSample[]; skipStart: number }
+  | { kind: 'audio'; codec: AudioCodecConfig; timescale: number; samples: OutSample[]; skipStart: number };
+
 /**
- * Incremental single-video-track MP4 writer: ftyp, a 64-bit mdat that grows as samples arrive,
- * then moov at the end. Only the sample table lives in memory.
+ * Incremental MP4 writer: ftyp, a 64-bit mdat that grows as samples arrive, then moov at the end.
+ * Video and audio samples may interleave in any order. Only the sample tables live in memory.
  */
 export class Mp4Writer {
   private writable: FileSystemWritableFileStream | null = null;
   private written = 0;
   private mdatStart = 0;
-  private samples: OutSample[] = [];
+  private tracks: OutTrack[] = [];
 
   constructor(private readonly handle: FileSystemFileHandle) {}
 
@@ -27,7 +31,30 @@ export class Mp4Writer {
   }
 
   get sampleCount(): number {
-    return this.samples.length;
+    return this.tracks.reduce((a, t) => a + t.samples.length, 0);
+  }
+
+  /** Declares a track; returns its index for addSample. Video must be declared first. */
+  addVideoTrack(codec: VideoCodecConfig, timescale: number): number {
+    this.tracks.push({ kind: 'video', codec, timescale, samples: [], skipStart: 0 });
+    return this.tracks.length - 1;
+  }
+
+  /** The encoder only reveals its avcC after the first chunk, so the video codec may be finalized late. */
+  setVideoCodec(track: number, codec: VideoCodecConfig): void {
+    const t = this.tracks[track];
+    if (t?.kind === 'video') t.codec = codec;
+  }
+
+  setAudioCodec(track: number, codec: AudioCodecConfig): void {
+    const t = this.tracks[track];
+    if (t?.kind === 'audio') t.codec = codec;
+  }
+
+  /** `skipStart` (media units) is hidden by the edit list: codec priming samples the decoder emits before real audio. */
+  addAudioTrack(codec: AudioCodecConfig, timescale: number, skipStart = 0): number {
+    this.tracks.push({ kind: 'audio', codec, timescale, samples: [], skipStart });
+    return this.tracks.length - 1;
   }
 
   async begin(): Promise<void> {
@@ -40,17 +67,17 @@ export class Mp4Writer {
     await this.put(new BoxWriter().u32(1).fourcc('mdat').u64(0).toUint8Array());
   }
 
-  async addSample(data: Uint8Array, dts: number, cts: number, duration: number, sync: boolean): Promise<void> {
+  async addSample(data: Uint8Array, dts: number, cts: number, duration: number, sync: boolean, track = 0): Promise<void> {
     const offset = this.written;
     await this.put(data);
-    this.samples.push({ size: data.byteLength, offset, dts, cts, duration, sync });
+    this.tracks[track]!.samples.push({ size: data.byteLength, offset, dts, cts, duration, sync });
   }
 
-  async finish(codec: VideoCodecConfig, timescale: number): Promise<number> {
+  async finish(): Promise<number> {
     const w = this.writable!;
     const mdatSize = this.written - this.mdatStart;
     await w.write({ type: 'write', position: this.mdatStart + 8, data: new BoxWriter().u64(mdatSize).toUint8Array() });
-    const moov = buildMoov(this.samples, codec, timescale);
+    const moov = buildMoov(this.tracks.filter((t) => t.samples.length > 0));
     await w.write({ type: 'write', position: this.written, data: moov });
     this.written += moov.length;
     await w.close();
@@ -69,73 +96,87 @@ export class Mp4Writer {
   }
 }
 
-function buildMoov(samples: OutSample[], codec: VideoCodecConfig, timescale: number): Uint8Array<ArrayBuffer> {
-  const last = samples[samples.length - 1]!;
-  const mediaDuration = last.dts + last.duration;
-  let minCts = Infinity;
-  let maxCtsEnd = 0;
-  let negativeOffsets = false;
-  for (const s of samples) {
-    if (s.cts < minCts) minCts = s.cts;
-    if (s.cts + s.duration > maxCtsEnd) maxCtsEnd = s.cts + s.duration;
-    if (s.cts < s.dts) negativeOffsets = true;
-  }
-  const presentationDuration = maxCtsEnd - minCts;
+/** The movie timescale is the first (video) track's so durations stay exact for it. */
+function buildMoov(tracks: OutTrack[]): Uint8Array<ArrayBuffer> {
+  const movieTimescale = tracks[0]!.timescale;
+  const stats = tracks.map((t) => {
+    const last = t.samples[t.samples.length - 1]!;
+    let minCts = Infinity;
+    let maxCtsEnd = 0;
+    let negativeOffsets = false;
+    for (const s of t.samples) {
+      if (s.cts < minCts) minCts = s.cts;
+      if (s.cts + s.duration > maxCtsEnd) maxCtsEnd = s.cts + s.duration;
+      if (s.cts < s.dts) negativeOffsets = true;
+    }
+    const presentation = Math.max(1, maxCtsEnd - minCts - t.skipStart);
+    return { mediaDuration: last.dts + last.duration, minCts: minCts + t.skipStart, presentation, negativeOffsets, movieDuration: Math.round((presentation * movieTimescale) / t.timescale) };
+  });
+  const movieDuration = Math.max(...stats.map((s) => s.movieDuration));
   const w = new BoxWriter();
   const matrix = () => w.u32(0x00010000).u32(0).u32(0).u32(0).u32(0x00010000).u32(0).u32(0).u32(0).u32(0x40000000);
 
   w.box('moov', () => {
     w.fullBox('mvhd', 1, 0, () => {
-      w.u64(0).u64(0).u32(timescale).u64(presentationDuration).u32(0x00010000).u16(0x0100).u16(0).u32(0).u32(0);
+      w.u64(0).u64(0).u32(movieTimescale).u64(movieDuration).u32(0x00010000).u16(0x0100).u16(0).u32(0).u32(0);
       matrix();
-      w.zeros(24).u32(2);
+      w.zeros(24).u32(tracks.length + 1);
     });
-    w.box('trak', () => {
-      w.fullBox('tkhd', 1, 3, () => {
-        w.u64(0).u64(0).u32(1).u32(0).u64(presentationDuration).u32(0).u32(0).u16(0).u16(0).u16(0).u16(0);
-        matrix();
-        w.u32(codec.codedWidth << 16).u32(codec.codedHeight << 16);
-      });
-      w.box('edts', () => {
-        w.fullBox('elst', 1, 0, () => {
-          w.u32(1).u64(presentationDuration).u64(minCts).u16(1).u16(0);
+    tracks.forEach((t, ti) => {
+      const st = stats[ti]!;
+      const isVideo = t.kind === 'video';
+      w.box('trak', () => {
+        w.fullBox('tkhd', 1, 3, () => {
+          w.u64(0).u64(0).u32(ti + 1).u32(0).u64(st.movieDuration).u32(0).u32(0).u16(0).u16(0).u16(isVideo ? 0 : 0x0100).u16(0);
+          matrix();
+          if (isVideo) w.u32(t.codec.codedWidth << 16).u32(t.codec.codedHeight << 16);
+          else w.u32(0).u32(0);
         });
-      });
-      w.box('mdia', () => {
-        w.fullBox('mdhd', 1, 0, () => {
-          w.u64(0).u64(0).u32(timescale).u64(mediaDuration).u16(0x55c4).u16(0);
-        });
-        w.fullBox('hdlr', 0, 0, () => {
-          w.u32(0).fourcc('vide').u32(0).u32(0).u32(0).bytes(new TextEncoder().encode('VideoHandler')).u8(0);
-        });
-        w.box('minf', () => {
-          w.fullBox('vmhd', 0, 1, () => w.u16(0).u16(0).u16(0).u16(0));
-          w.box('dinf', () => {
-            w.fullBox('dref', 0, 0, () => {
-              w.u32(1);
-              w.fullBox('url ', 0, 1, () => {});
-            });
+        w.box('edts', () => {
+          w.fullBox('elst', 1, 0, () => {
+            w.u32(1).u64(st.movieDuration).u64(st.minCts).u16(1).u16(0);
           });
-          w.box('stbl', () => {
-            w.fullBox('stsd', 0, 0, () => {
-              w.u32(1);
-              writeAvc1(w, codec);
+        });
+        w.box('mdia', () => {
+          w.fullBox('mdhd', 1, 0, () => {
+            w.u64(0).u64(0).u32(t.timescale).u64(st.mediaDuration).u16(0x55c4).u16(0);
+          });
+          w.fullBox('hdlr', 0, 0, () => {
+            w.u32(0).fourcc(isVideo ? 'vide' : 'soun').u32(0).u32(0).u32(0).bytes(new TextEncoder().encode(isVideo ? 'VideoHandler' : 'SoundHandler')).u8(0);
+          });
+          w.box('minf', () => {
+            if (isVideo) w.fullBox('vmhd', 0, 1, () => w.u16(0).u16(0).u16(0).u16(0));
+            else w.fullBox('smhd', 0, 0, () => w.u16(0).u16(0));
+            w.box('dinf', () => {
+              w.fullBox('dref', 0, 0, () => {
+                w.u32(1);
+                w.fullBox('url ', 0, 1, () => {});
+              });
             });
-            writeStts(w, samples);
-            if (samples.some((s) => s.cts !== s.dts)) writeCtts(w, samples, negativeOffsets);
-            w.fullBox('stss', 0, 0, () => {
-              const keys = samples.map((s, i) => (s.sync ? i + 1 : -1)).filter((i) => i > 0);
-              w.u32(keys.length);
-              for (const k of keys) w.u32(k);
-            });
-            w.fullBox('stsc', 0, 0, () => w.u32(1).u32(1).u32(1).u32(1));
-            w.fullBox('stsz', 0, 0, () => {
-              w.u32(0).u32(samples.length);
-              for (const s of samples) w.u32(s.size);
-            });
-            w.fullBox('co64', 0, 0, () => {
-              w.u32(samples.length);
-              for (const s of samples) w.u64(s.offset);
+            w.box('stbl', () => {
+              w.fullBox('stsd', 0, 0, () => {
+                w.u32(1);
+                if (t.kind === 'video') writeAvc1(w, t.codec);
+                else writeMp4a(w, t.codec);
+              });
+              writeStts(w, t.samples);
+              if (t.samples.some((s) => s.cts !== s.dts)) writeCtts(w, t.samples, st.negativeOffsets);
+              if (isVideo) {
+                w.fullBox('stss', 0, 0, () => {
+                  const keys = t.samples.map((s, i) => (s.sync ? i + 1 : -1)).filter((i) => i > 0);
+                  w.u32(keys.length);
+                  for (const k of keys) w.u32(k);
+                });
+              }
+              w.fullBox('stsc', 0, 0, () => w.u32(1).u32(1).u32(1).u32(1));
+              w.fullBox('stsz', 0, 0, () => {
+                w.u32(0).u32(t.samples.length);
+                for (const s of t.samples) w.u32(s.size);
+              });
+              w.fullBox('co64', 0, 0, () => {
+                w.u32(t.samples.length);
+                for (const s of t.samples) w.u64(s.offset);
+              });
             });
           });
         });
@@ -143,6 +184,24 @@ function buildMoov(samples: OutSample[], codec: VideoCodecConfig, timescale: num
     });
   });
   return w.toUint8Array();
+}
+
+/** mp4a sample entry with an esds: AAC (OTI 0x40 + AudioSpecificConfig) or MP3 (OTI 0x6B, no config). */
+function writeMp4a(w: BoxWriter, codec: AudioCodecConfig): void {
+  const isMp3 = codec.codec === 'mp3';
+  w.box('mp4a', () => {
+    w.zeros(6).u16(1).zeros(8).u16(codec.channels).u16(16).u16(0).u16(0).u32(codec.sampleRate << 16);
+    w.fullBox('esds', 0, 0, () => {
+      const dsi = isMp3 ? new Uint8Array(0) : (codec.description ?? new Uint8Array(0));
+      const dsiLen = isMp3 ? 0 : 2 + dsi.length;
+      const dcdLen = 13 + dsiLen;
+      const esdLen = 3 + 2 + dcdLen + 3;
+      w.u8(3).u8(esdLen).u16(1).u8(0);
+      w.u8(4).u8(dcdLen).u8(isMp3 ? 0x6b : 0x40).u8(0x15).u8(0).u16(0).u32(0).u32(0);
+      if (!isMp3) w.u8(5).u8(dsi.length).bytes(dsi);
+      w.u8(6).u8(1).u8(2);
+    });
+  });
 }
 
 function writeAvc1(w: BoxWriter, codec: VideoCodecConfig): void {

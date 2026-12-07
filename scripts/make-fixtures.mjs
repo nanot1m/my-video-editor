@@ -44,6 +44,11 @@ const fixtures = [
       '-c:v', 'libx264', '-preset', 'veryfast', '-bf', '2', '-g', '40', '-pix_fmt', 'yuv420p', '-an', '-movflags', '+faststart'],
   },
   {
+    name: 'mp3-audio.mp4',
+    args: ['-f', 'lavfi', '-i', 'testsrc2=size=320x180:rate=30', '-f', 'lavfi', '-i', 'sine=frequency=660:sample_rate=44100',
+      '-t', '4', '-c:v', 'libx264', '-preset', 'veryfast', '-g', '30', '-pix_fmt', 'yuv420p', '-c:a', 'libmp3lame', '-b:a', '128k', '-movflags', '+faststart'],
+  },
+  {
     name: 'long.mp4',
     only: '--long',
     args: ['-f', 'lavfi', '-i', 'testsrc2=size=1280x720:rate=30', '-t', '600', '-c:v', 'libx264', '-preset', 'ultrafast',

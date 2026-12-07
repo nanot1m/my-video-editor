@@ -44,8 +44,12 @@ document.addEventListener('keydown', (e) => {
   } else if (e.key === 'Delete' || e.key === 'Backspace') {
     e.preventDefault();
     app.deleteSelected(e.shiftKey);
-  } else if (e.key === 't' || e.key === 'T') {
-    app.addTrack();
+  } else if (e.key === 'a' || e.key === 'A') {
+    app.detachSelectedAudio();
+  } else if (e.key === 't') {
+    app.addTrack('video');
+  } else if (e.key === 'T') {
+    app.addTrack('audio');
   } else if (e.key === 'ArrowLeft') {
     e.preventDefault();
     e.shiftKey ? app.seek(s.playheadUs - 1_000_000) : app.step(-1);

@@ -27,12 +27,21 @@ interface ClipPlan {
 
 const WRITE_BATCH_BYTES = 8 * 1024 * 1024;
 
-/** Stream copy applies only when the output is exactly one source's frames, unscaled, at normal speed. */
+/**
+ * Stream copy applies only when the output is exactly one source's frames, unscaled, at normal speed.
+ * Audio tracks may only hold the untouched linked partners of those video clips (unity gain and volume).
+ */
 export function copyEligible(timeline: Timeline): { ok: true; clips: Clip[] } | { ok: false; reason: string } {
-  const tracks = timeline.tracks.filter((t) => t.visible && t.clips.length > 0);
+  const tracks = timeline.tracks.filter((t) => t.kind === 'video' && t.visible && t.clips.length > 0);
   if (tracks.length === 0) return { ok: false, reason: 'Timeline is empty' };
-  if (tracks.length > 1) return { ok: false, reason: 'more than one track has clips' };
+  if (tracks.length > 1) return { ok: false, reason: 'more than one video track has clips' };
   const clips = tracks[0]!.clips;
+  if (timeline.tracks.some((t) => t.kind === 'audio' && t.visible && !t.muted && t.clips.length > 0)) {
+    return { ok: false, reason: 'there are clips on audio lanes (detached or added audio needs mixing)' };
+  }
+  const attached = clips.map((c) => !!c.attachedAudio && !tracks[0]!.muted);
+  if (attached.some((x) => x !== attached[0])) return { ok: false, reason: 'some clips have attached audio and some do not' };
+  if (attached[0] && (tracks[0]!.volume !== 1 || clips.some((c) => c.gain !== 1))) return { ok: false, reason: 'audio gain or volume was changed' };
   for (let i = 1; i < clips.length; i++) {
     const prev = clips[i - 1]!;
     if (clips[i]!.timelineStartUs !== prev.timelineStartUs + Math.round((prev.sourceOutUs - prev.sourceInUs) / prev.playbackRate)) {
@@ -70,9 +79,38 @@ export function planCopy(timeline: Timeline, getSource: (id: string) => OpenSour
     }
     plans.push(planClip(clip, source, warnings));
   }
-  if (plans.some((p) => p.source.parsed.hasAudio)) warnings.push('Audio tracks were not exported.');
-  const estimatedBytes = plans.reduce((a, p) => a + rangeBytes(p.source.parsed.index, p.start, p.end), 0);
+  const wantAudio = eligible.clips.every((c) => c.attachedAudio) && !timeline.tracks.find((t) => t.kind === 'video' && t.clips.length)!.muted;
+  const audioOk = wantAudio && plans.every((p) => p.source.parsed.audio) && plans.every((p) => sameAudio(plans[0]!.source, p.source));
+  if (wantAudio && !audioOk) warnings.push('Audio was not exported (unsupported codec or mixed audio configurations).');
+  let estimatedBytes = plans.reduce((a, p) => a + rangeBytes(p.source.parsed.index, p.start, p.end), 0);
+  if (audioOk) for (const p of plans) estimatedBytes += audioRange(p).bytes;
   return { plans, plan: { mode: 'copy', warnings, estimatedBytes } };
+}
+
+function sameAudio(a: OpenSource, b: OpenSource): boolean {
+  const x = a.parsed.audio;
+  const y = b.parsed.audio;
+  if (!x || !y) return false;
+  const dx = x.codec.description ?? new Uint8Array(0);
+  const dy = y.codec.description ?? new Uint8Array(0);
+  return x.codec.codec === y.codec.codec && x.timescale === y.timescale && dx.length === dy.length && dx.every((v, i) => v === dy[i]);
+}
+
+/** AAC frames are independently decodable, so an audio cut lands on the frame containing each boundary. */
+function audioRange(p: ClipPlan): { start: number; end: number; bytes: number } {
+  const audio = p.source.parsed.audio!;
+  const idx = audio.index;
+  const vIdx = p.source.parsed.index;
+  const inUs = vIdx.ptsUs(p.start);
+  let maxPts = -Infinity;
+  for (let i = p.start; i <= p.end; i++) maxPts = Math.max(maxPts, vIdx.ptsUs(i));
+  const outUs = maxPts + vIdx.durationUsOf(vIdx.findSampleAtPts(maxPts));
+  const start = idx.findSampleAtPts(Math.min(inUs, audio.durationUs - 1));
+  let end = idx.findSampleAtPts(Math.max(inUs, Math.min(outUs, audio.durationUs) - 1));
+  if (idx.ptsUs(end) + idx.durationUsOf(end) > outUs + 1000 && end > start) end--;
+  let bytes = 0;
+  for (let i = start; i <= end; i++) bytes += idx.data.sizes[i]!;
+  return { start, end, bytes };
 }
 
 function describe(s: OpenSource): string {
@@ -94,12 +132,18 @@ export async function exportCopy(
   const first = plans[0]!.source;
   const totalBytes = plan.estimatedBytes;
   const writer = new Mp4Writer(handle);
+  writer.addVideoTrack(first.parsed.codec, first.parsed.timescale);
+  const withAudio = plans.every((p) => p.clip.attachedAudio) && plans.every((p) => p.source.parsed.audio) && plans.every((p) => sameAudio(first, p.source));
+  // The source's edit list already hides its codec priming; carry that offset over.
+  const audioTrack = withAudio ? writer.addAudioTrack(first.parsed.audio!.codec, first.parsed.audio!.timescale, first.parsed.audio!.index.data.ptsShift) : -1;
   await writer.begin();
   try {
     let dtsBase = 0;
     let lastDts = 0;
     let lastDuration = 0;
+    let audioDtsBase = 0;
     for (const p of plans) {
+      const clipStartDts = dtsBase;
       const index = p.source.parsed.index;
       const d = index.data;
       const firstDts = d.dts[p.start]!;
@@ -123,8 +167,32 @@ export async function exportCopy(
         i = j + 1;
       }
       dtsBase = lastDts + lastDuration;
+      if (withAudio) {
+        const audio = p.source.parsed.audio!;
+        const ar = audioRange(p);
+        const ad = audio.index.data;
+        const firstDts = ad.dts[ar.start]!;
+        let i = ar.start;
+        while (i <= ar.end) {
+          let j = i;
+          let bytes = ad.sizes[i]!;
+          while (j + 1 <= ar.end && bytes + ad.sizes[j + 1]! <= WRITE_BATCH_BYTES) {
+            j++;
+            bytes += ad.sizes[j]!;
+          }
+          const range = audio.index.byteRange(i, j);
+          const buf = await p.source.reader.read(range.offset, range.length);
+          for (let k = i; k <= j; k++) {
+            const off = ad.offsets[k]! - range.offset;
+            await writer.addSample(buf.subarray(off, off + ad.sizes[k]!), audioDtsBase + (ad.dts[k]! - firstDts), audioDtsBase + (ad.cts[k]! - firstDts), ad.durations[k]!, true, audioTrack);
+          }
+          i = j + 1;
+        }
+        // Advance by the video duration actually copied so the next clip's audio stays aligned.
+        audioDtsBase += Math.round(((dtsBase - clipStartDts) * audio.timescale) / first.parsed.timescale);
+      }
     }
-    const bytes = await writer.finish(first.parsed.codec, first.parsed.timescale);
+    const bytes = await writer.finish();
     progress(1, 'Done');
     return { bytes, warnings: plan.warnings };
   } catch (e) {

@@ -17,6 +17,23 @@ export interface VideoCodecConfig {
   pasp?: { hSpacing: number; vSpacing: number };
 }
 
+export interface AudioCodecConfig {
+  /** WebCodecs codec string, e.g. "mp4a.40.2". */
+  codec: string;
+  sampleRate: number;
+  channels: number;
+  /** AudioSpecificConfig from the esds DecoderSpecificInfo. */
+  description: Uint8Array | undefined;
+}
+
+export interface ParsedAudio {
+  trackId: number;
+  timescale: number;
+  durationUs: number;
+  codec: AudioCodecConfig;
+  index: SampleIndex;
+}
+
 export interface ParsedMp4 {
   trackId: number;
   timescale: number;
@@ -28,6 +45,8 @@ export interface ParsedMp4 {
   moovAtStart: boolean;
   bytesReadForMetadata: number;
   hasAudio: boolean;
+  /** First AAC track, when present and supported. */
+  audio?: ParsedAudio;
 }
 
 export interface ParseOptions {
@@ -96,12 +115,13 @@ export async function parseMp4(reader: MediaReader, opts: ParseOptions = {}, sig
 
   const ptsShift = editListShift(track, movie.timescale);
   const index = SampleIndex.build(track.timescale, ptsShift, samples);
+  const audio = extractAudio(file, movie);
 
   // Release MP4Box state; the index is what we keep.
   trak.samples = [];
   releaseIsoFile(file);
 
-  return {
+  const result: ParsedMp4 = {
     trackId: track.id,
     timescale: track.timescale,
     movieTimescale: movie.timescale,
@@ -112,6 +132,48 @@ export async function parseMp4(reader: MediaReader, opts: ParseOptions = {}, sig
     moovAtStart: movie.isProgressive,
     bytesReadForMetadata: bytesRead,
     hasAudio: movie.audioTracks.length > 0,
+  };
+  if (audio) result.audio = audio;
+  return result;
+}
+
+/** MP4 codec strings WebCodecs can decode: AAC (mp4a.40.x) and MPEG audio layer 3 (mp4a.6b / mp4a.69). */
+export function webCodecsAudioCodec(mp4Codec: string): string | null {
+  if (mp4Codec.startsWith('mp4a.40')) return mp4Codec;
+  if (mp4Codec === 'mp4a.6b' || mp4Codec === 'mp4a.69') return 'mp3';
+  return null;
+}
+
+/** Picks the first decodable audio track, preferring AAC. Others are reported via hasAudio only. */
+function extractAudio(file: ISOFile, movie: Movie): ParsedAudio | undefined {
+  const track = movie.audioTracks.find((t) => t.codec.startsWith('mp4a.40')) ?? movie.audioTracks.find((t) => webCodecsAudioCodec(t.codec));
+  if (!track) return undefined;
+  const codecString = webCodecsAudioCodec(track.codec)!;
+  const trak = file.getTrackById(track.id);
+  const samples = trak.samples;
+  if (!samples || samples.length === 0) return undefined;
+  const entry = trak.mdia.minf.stbl.stsd.entries[0] as unknown as {
+    channel_count?: number;
+    samplerate?: number;
+    esds?: { esd?: { descs?: Array<{ tag: number; descs?: Array<{ tag: number; data?: Uint8Array }> }> } };
+  };
+  const dcd = entry?.esds?.esd?.descs?.find((d) => d.tag === 4);
+  const dsi = dcd?.descs?.find((d) => d.tag === 5);
+  const description = codecString === 'mp3' ? undefined : dsi?.data ? new Uint8Array(dsi.data) : undefined;
+  const ptsShift = editListShift(track, movie.timescale);
+  const index = SampleIndex.build(track.timescale, ptsShift, samples);
+  trak.samples = [];
+  return {
+    trackId: track.id,
+    timescale: track.timescale,
+    durationUs: index.durationUs,
+    codec: {
+      codec: codecString,
+      sampleRate: track.audio?.sample_rate ?? entry.samplerate ?? 48000,
+      channels: track.audio?.channel_count ?? entry.channel_count ?? 2,
+      description,
+    },
+    index,
   };
 }
 

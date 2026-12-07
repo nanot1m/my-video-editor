@@ -44,19 +44,21 @@ async function openSource(name: string): Promise<OpenSource> {
   return { id: name, reader, parsed: await parseMp4(reader), size: blob.size };
 }
 
-/** Single-track timeline whose canvas matches the source so stream copy is eligible. */
+/** Single-track timeline whose canvas matches the source so stream copy is eligible; audio stays attached. */
 function fullTimeline(src: OpenSource) {
   const c = src.parsed.codec;
-  return addClip(emptyTimeline({ width: c.codedWidth, height: c.codedHeight, fps: 30 }), 0, src.id, src.parsed.durationUs, { width: c.codedWidth, height: c.codedHeight });
+  return addClip(emptyTimeline({ width: c.codedWidth, height: c.codedHeight, fps: 30 }), 0, src.id, src.parsed.durationUs, { width: c.codedWidth, height: c.codedHeight }, undefined, {
+    attachedAudio: !!src.parsed.audio,
+  });
 }
 
 const ffmpeg = ['/opt/homebrew/bin/ffmpeg', '/usr/local/bin/ffmpeg', '/Applications/OpenScreen Studio.app/Contents/MacOS/ffmpeg'].find((p) => existsSync(p));
 
-function ffmpegDecodes(bytes: Uint8Array): { ok: boolean; frames: number; log: string } {
+function ffmpegDecodes(bytes: Uint8Array, stream = '0:v'): { ok: boolean; frames: number; log: string } {
   const dir = mkdtempSync(join(tmpdir(), 'remux-'));
   const path = join(dir, 'out.mp4');
   writeFileSync(path, bytes);
-  const r = spawnSync(ffmpeg!, ['-hide_banner', '-v', 'error', '-xerror', '-i', path, '-map', '0:v', '-f', 'null', '-', '-stats'], { encoding: 'utf8' });
+  const r = spawnSync(ffmpeg!, ['-hide_banner', '-v', 'error', '-xerror', '-i', path, '-map', stream, '-f', 'null', '-', '-stats'], { encoding: 'utf8' });
   const frames = Number(/frame=\s*(\d+)/.exec([...r.stderr.matchAll(/frame=\s*\d+/g)].pop()?.[0] ?? '')?.[1] ?? 0);
   return { ok: r.status === 0 && !/error|invalid/i.test(r.stderr.replace(/frame=.*$/gm, '')), frames, log: r.stderr };
 }
@@ -81,11 +83,17 @@ describe('stream-copy export', () => {
     const result = await exportTimeline(handle, t, () => src, () => {});
     const out = bytes();
     expect(result.bytes).toBe(out.length);
-    expect(result.warnings).toEqual(['Audio tracks were not exported.']);
+    expect(result.warnings).toEqual([]);
 
     const parsed = await parseMp4(new FileMediaReader(new Blob([out])));
     expect(parsed.nbSamples).toBe(60);
     expect(parsed.index.keyframeCount).toBe(2);
+    // Audio copied alongside: ~2 s of 1024-sample AAC frames at 48 kHz.
+    expect(parsed.hasAudio).toBe(true);
+    expect(parsed.audio!.index.length).toBeGreaterThanOrEqual(92);
+    expect(parsed.audio!.index.length).toBeLessThanOrEqual(96);
+    expect(parsed.audio!.durationUs).toBeGreaterThan(1_950_000);
+    expect(parsed.audio!.durationUs).toBeLessThan(2_060_000);
     expect(parsed.codec.codec).toBe(src.parsed.codec.codec);
     expect(Array.from(parsed.codec.description!)).toEqual(Array.from(src.parsed.codec.description!));
     expect(parsed.durationUs).toBe(2_000_000);
@@ -102,6 +110,8 @@ describe('stream-copy export', () => {
       const r = ffmpegDecodes(out);
       expect(r.log.replace(/frame=.*$/gm, '').trim(), r.log).toBe('');
       expect(r.ok).toBe(true);
+      const a = ffmpegDecodes(out, '0:a');
+      expect(a.log.replace(/size=.*$/gm, '').trim(), a.log).toBe('');
     }
   });
 
@@ -170,13 +180,13 @@ describe('export planning', () => {
     const b = await openSource('short-bframes.mp4');
     const get = (id: string) => (id === a.id ? a : id === b.id ? b : undefined);
     let t = fullTimeline(a);
-    t = addClip(t, 0, b.id, b.parsed.durationUs, { width: 640, height: 360 });
+    t = addClip(t, 0, b.id, b.parsed.durationUs, { width: 640, height: 360 }, undefined, { attachedAudio: true });
     expect(() => planCopy(t, get)).toThrow(/mixes avc1/);
     expect(() => planCopy(fullTimeline(a), () => undefined)).toThrow(/not open/);
     const single = planCopy(fullTimeline(a), get);
     expect(single.plan.mode).toBe('copy');
     expect(single.plan.estimatedBytes).toBeGreaterThan(10_000_000);
-    expect(single.plan.warnings).toEqual(['Audio tracks were not exported.']);
+    expect(single.plan.warnings).toEqual([]);
     // Node has no VideoEncoder, so planExport must surface the transcode path's unavailability clearly.
     await expect(planExport(t, get)).rejects.toThrow(/VideoEncoder is not available/);
   });

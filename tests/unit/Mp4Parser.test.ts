@@ -38,6 +38,40 @@ describe.each(names)('parseMp4 %s', (name) => {
   });
 });
 
+describe('audio track', () => {
+  it.skipIf(!hasFixture('short-bframes.mp4'))('indexes the AAC track with its AudioSpecificConfig', async () => {
+    const reader = new FileMediaReader(await fixtureBlob('short-bframes.mp4'));
+    const parsed = await parseMp4(reader);
+    const a = parsed.audio!;
+    expect(a.codec.codec).toBe('mp4a.40.2');
+    expect(a.codec.sampleRate).toBe(48000);
+    expect(a.codec.channels).toBe(1);
+    // AAC-LC, 48 kHz, mono; ffmpeg appends an explicit no-SBR extension.
+    expect(Array.from(a.codec.description!.slice(0, 2))).toEqual([0x11, 0x88]);
+    expect(a.index.length).toBeGreaterThan(200);
+    expect(a.index.at(0).isKeyframe).toBe(true);
+    expect(a.durationUs).toBeGreaterThan(5_900_000);
+    expect(a.index.at(1).dts - a.index.at(0).dts).toBe(Math.round((1024 * 1e6) / 48000));
+  });
+
+  it.skipIf(!hasFixture('mp3-audio.mp4'))('maps MPEG layer 3 audio to the WebCodecs mp3 codec', async () => {
+    const parsed = await parseMp4(new FileMediaReader(await fixtureBlob('mp3-audio.mp4')));
+    const a = parsed.audio!;
+    expect(a.codec.codec).toBe('mp3');
+    expect(a.codec.sampleRate).toBe(44100);
+    expect(a.codec.channels).toBe(1);
+    expect(a.codec.description).toBeUndefined();
+    expect(a.index.length).toBeGreaterThan(100);
+    expect(a.index.at(1).dts - a.index.at(0).dts).toBe(Math.round((1152 * 1e6) / 44100));
+  });
+
+  it.skipIf(!hasFixture('short-baseline.mp4'))('reports no audio for silent files', async () => {
+    const parsed = await parseMp4(new FileMediaReader(await fixtureBlob('short-baseline.mp4')));
+    expect(parsed.audio).toBeUndefined();
+    expect(parsed.hasAudio).toBe(false);
+  });
+});
+
 describe('parseMp4 specifics', () => {
   it.skipIf(!hasFixture('short-bframes.mp4'))('detects reordering in a B-frame file', async () => {
     const reader = new FileMediaReader(await fixtureBlob('short-bframes.mp4'));

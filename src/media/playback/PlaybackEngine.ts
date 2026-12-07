@@ -6,8 +6,9 @@ import type { MediaReader } from '../reader/MediaReader';
 import { VideoDecoderSession, decoderConfigFrom } from '../codec/VideoDecoderSession';
 import { loadChunks } from '../SampleLoader';
 import { composite, type Layer } from '../render/Compositor';
-import { MonotonicClock, type MediaClock } from './Clock';
+import { RemoteClock } from './RemoteClock';
 import { TrackPlayer, type TrackPlayerOptions } from './TrackPlayer';
+import { AudioTrackPlayer, type PcmChunk } from './AudioTrackPlayer';
 import type { Metrics, PlaybackState } from '../worker/protocol';
 
 export interface OpenSource {
@@ -21,6 +22,9 @@ export interface EngineEvents {
   onStatus(state: PlaybackState, timeUs: number): void;
   onTime(timeUs: number): void;
   onError(err: MediaError): void;
+  onAudioStart(atUs: number): void;
+  onAudioStop(): void;
+  onAudioPcm(chunk: PcmChunk, transfer: ArrayBuffer): void;
 }
 
 const PLAYER_OPTS: TrackPlayerOptions = { frameHighWater: 8, decodeHighWater: 12, batchSamples: 16 };
@@ -34,10 +38,13 @@ const PLAYER_OPTS: TrackPlayerOptions = { frameHighWater: 8, decodeHighWater: 12
 export class PlaybackEngine {
   private readonly sources = new Map<string, OpenSource>();
   private timeline: Timeline = emptyTimeline();
-  private players: TrackPlayer[] = [];
+  /** One entry per timeline track; video tracks get a TrackPlayer, audio tracks an AudioTrackPlayer. */
+  private players: Array<TrackPlayer | null> = [];
+  private audioPlayers: Array<AudioTrackPlayer | null> = [];
   private canvas: OffscreenCanvas | null = null;
   private ctx: OffscreenCanvasRenderingContext2D | null = null;
-  private clock: MediaClock = new MonotonicClock();
+  /** Anchored by the main thread's AudioContext while playing; free-running otherwise. */
+  private clock = new RemoteClock();
   private state: PlaybackState = 'idle';
   private generation = 0;
   private playheadUs = 0;
@@ -93,18 +100,49 @@ export class PlaybackEngine {
   setTimeline(t: Timeline): void {
     const prev = this.timeline;
     this.timeline = t;
-    while (this.players.length > t.tracks.length) this.players.pop()!.dispose();
+    while (this.players.length > t.tracks.length) {
+      this.players.pop()?.dispose();
+      this.audioPlayers.pop()?.dispose();
+    }
     const changed: number[] = [];
+    let audioChanged = false;
     t.tracks.forEach((track, i) => {
-      const p = this.players[i];
-      if (p) {
-        if (!sameTiming(prev.tracks[i], track)) changed.push(i);
-        p.setTrack(track);
+      const prevTrack = prev.tracks[i];
+      const kindChanged = prevTrack?.kind !== track.kind;
+      if (kindChanged && i < this.players.length) {
+        this.players[i]?.dispose();
+        this.audioPlayers[i]?.dispose();
+        this.players[i] = null;
+        this.audioPlayers[i] = null;
+      }
+      if (track.kind === 'video') {
+        const p = this.players[i];
+        if (p) {
+          if (!sameTiming(prevTrack, track)) changed.push(i);
+          p.setTrack(track);
+        } else {
+          this.players[i] = new TrackPlayer(track, (id) => this.sources.get(id), (e) => this.onPlayerError(e), PLAYER_OPTS);
+          if (track.clips.length) changed.push(i);
+        }
+      } else this.players[i] = null;
+      // Every track feeds an audio player: audio lanes directly, video lanes through their attached audio.
+      const audioTrack = audioView(track);
+      const a = this.audioPlayers[i];
+      if (a) {
+        if (!sameTiming(prevTrack && audioView(prevTrack), audioTrack) || prevTrack?.muted !== track.muted) audioChanged = true;
+        a.setTrack(audioTrack);
       } else {
-        this.players.push(new TrackPlayer(track, (id) => this.sources.get(id), (e) => this.onPlayerError(e), PLAYER_OPTS));
-        if (track.clips.length) changed.push(i);
+        this.audioPlayers[i] = new AudioTrackPlayer(
+          audioTrack,
+          (id) => this.sources.get(id),
+          (chunk, buf) => this.events.onAudioPcm(chunk, buf),
+          (e) => this.onPlayerError(e),
+          i,
+        );
+        if (audioTrack.clips.length) audioChanged = true;
       }
     });
+    if (audioChanged) changed.push(-1);
     const dur = timelineDurationUs(t);
     const now = this.currentTimeUs();
     const playing = this.state === 'playing' || this.state === 'buffering' || this.state === 'seeking';
@@ -115,20 +153,37 @@ export class PlaybackEngine {
       else if (this.state === 'idle') this.setState('paused');
       return;
     }
-    if (playing || now > dur || dur === 0 || changed.length === this.players.length) {
+    if (playing || now > dur || dur === 0 || changed.length >= this.videoPlayers().length) {
       this.seek(Math.min(now, dur));
       return;
     }
-    // Paused: re-prime only the tracks whose timing changed, at the current playhead.
+    // Paused: re-prime only the video tracks whose timing changed, at the current playhead.
+    // Audio-only changes need nothing now; audio re-primes when playback starts.
+    const videoChanged = changed.filter((i) => i >= 0);
     this.generation++;
     const gen = this.generation;
+    if (videoChanged.length === 0) return;
     this.setState('seeking');
-    Promise.all(changed.map((i) => this.players[i]!.prime(now, gen, false))).then(() => {
+    Promise.all(videoChanged.map((i) => this.players[i]!.prime(now, gen, false))).then(() => {
       if (gen !== this.generation) return;
-      for (const i of changed) this.players[i]!.presentHead(now);
+      for (const i of videoChanged) this.players[i]!.presentHead(now);
       this.render();
       this.setState(now >= dur ? 'ended' : 'paused');
     });
+  }
+
+  private videoPlayers(): TrackPlayer[] {
+    return this.players.filter((p): p is TrackPlayer => p !== null);
+  }
+
+  private audioList(): AudioTrackPlayer[] {
+    return this.audioPlayers.filter((p): p is AudioTrackPlayer => p !== null);
+  }
+
+  /** Main-thread audio clock anchor; `sentAt` is an epoch timestamp. */
+  anchorClock(mediaUs: number, sentAt: number): void {
+    const ageMs = Date.now() - sentAt;
+    if (this.state === 'playing' && ageMs >= 0 && ageMs < 500) this.clock.anchor(mediaUs, ageMs);
   }
 
   currentTimeUs(): number {
@@ -147,9 +202,10 @@ export class PlaybackEngine {
     this.clock.pause();
     this.clock.setTime(t);
     const started = performance.now();
+    this.stopAudio(gen);
 
     if (dur === 0) {
-      for (const p of this.players) p.cancel(gen);
+      for (const p of this.videoPlayers()) p.cancel(gen);
       this.render();
       this.setState('idle');
       return;
@@ -157,7 +213,7 @@ export class PlaybackEngine {
     this.setState('seeking');
     const atEnd = t >= dur;
     const primeAt = atEnd ? Math.max(0, t - 1) : t;
-    Promise.all(this.players.map((p) => p.prime(primeAt, gen, coarse))).then(() => {
+    Promise.all(this.videoPlayers().map((p) => p.prime(primeAt, gen, coarse))).then(() => {
       if (gen !== this.generation) return;
       const ms = performance.now() - started;
       if (coarse) this.lastCoarseSeekMs = ms;
@@ -167,7 +223,7 @@ export class PlaybackEngine {
         if (this.seekTimes.length > 50) this.seekTimes.shift();
       }
       this.seekCount++;
-      for (const p of this.players) p.presentHead(primeAt);
+      for (const p of this.videoPlayers()) p.presentHead(primeAt);
       this.render();
       if (this.wantPlaying && !atEnd) this.startClock();
       else {
@@ -199,8 +255,26 @@ export class PlaybackEngine {
     if (this.state === 'playing' || this.state === 'buffering') {
       this.playheadUs = this.clock.pause();
       this.stopRaf();
+      this.stopAudio(++this.generation);
       this.setState('paused');
       this.events.onTime(this.playheadUs);
+    }
+  }
+
+  private audioRunning = false;
+
+  private startAudio(atUs: number): void {
+    const gen = this.generation;
+    for (const a of this.audioList()) a.prime(atUs, gen);
+    this.audioRunning = true;
+    this.events.onAudioStart(atUs);
+  }
+
+  private stopAudio(gen: number): void {
+    for (const a of this.audioList()) a.cancel(gen);
+    if (this.audioRunning) {
+      this.audioRunning = false;
+      this.events.onAudioStop();
     }
   }
 
@@ -242,6 +316,7 @@ export class PlaybackEngine {
 
   private startClock(): void {
     this.clock.start(this.playheadUs);
+    this.startAudio(this.playheadUs);
     this.setState('playing');
     this.startRaf();
   }
@@ -266,20 +341,22 @@ export class PlaybackEngine {
     const dur = timelineDurationUs(this.timeline);
     if (this.state === 'buffering') {
       const now = this.playheadUs;
-      if (!this.players.some((p) => p.isStarving(now))) {
+      if (!this.videoPlayers().some((p) => p.isStarving(now))) {
         this.clock.start(now);
+        this.startAudio(now);
         this.setState('playing');
       } else return;
     }
     const now = this.clock.nowUs();
     if (now >= dur) {
-      for (const p of this.players) p.advance(dur);
+      for (const p of this.videoPlayers()) p.advance(dur);
       this.render();
       this.finish(dur);
       return;
     }
     let changed = false;
-    for (const p of this.players) if (p.advance(now)) changed = true;
+    for (const p of this.videoPlayers()) if (p.advance(now)) changed = true;
+    for (const a of this.audioList()) a.advance(now);
     if (changed) {
       this.render();
       this.presented++;
@@ -287,8 +364,9 @@ export class PlaybackEngine {
       this.fpsWindow.push(t);
       while (this.fpsWindow.length && this.fpsWindow[0]! < t - 1000) this.fpsWindow.shift();
     }
-    if (this.players.some((p) => p.isStarving(now))) {
+    if (this.videoPlayers().some((p) => p.isStarving(now))) {
       this.playheadUs = this.clock.pause();
+      this.stopAudio(++this.generation);
       this.setState('buffering');
       return;
     }
@@ -305,6 +383,7 @@ export class PlaybackEngine {
     this.clock.setTime(dur);
     this.wantPlaying = false;
     this.stopRaf();
+    this.stopAudio(++this.generation);
     this.setState('ended');
     this.events.onTime(dur);
   }
@@ -314,7 +393,7 @@ export class PlaybackEngine {
     const layers: Layer[] = [];
     this.players.forEach((p, i) => {
       const track = this.timeline.tracks[i];
-      const f = p.currentFrame;
+      const f = p?.currentFrame;
       if (!f || !track?.visible) return;
       // Transforms are read from the live timeline so edits apply without re-decoding.
       const clip = track.clips.find((c) => c.id === f.clipId);
@@ -358,7 +437,9 @@ export class PlaybackEngine {
     let decoded = 0;
     let preroll = 0;
     let continued = 0;
-    for (const p of this.players) {
+    let audioLead = 0;
+    for (const a of this.audioList()) audioLead = Math.max(audioLead, a.lastEmittedUs - this.currentTimeUs());
+    for (const p of this.videoPlayers()) {
       continued += p.seeksContinued;
       decodedQueue += p.queued;
       decodedBytes += p.bytesEstimate();
@@ -391,10 +472,12 @@ export class PlaybackEngine {
       framesDecoded: decoded,
       prerollDropped: preroll,
       hardwareAccelerated: 'unknown',
-      tracks: this.players.length,
+      tracks: this.videoPlayers().length,
       lastCoarseSeekMs: this.lastCoarseSeekMs,
       seeksContinued: continued,
       reseeksSkipped: this.reseeksSkipped,
+      audioLeadUs: Math.max(0, audioLead),
+      audioTracks: this.timeline.tracks.filter((t) => audioView(t).clips.length > 0).length,
     };
   }
 
@@ -428,11 +511,19 @@ export class PlaybackEngine {
   dispose(): void {
     this.generation++;
     this.stopRaf();
-    for (const p of this.players) p.dispose();
+    for (const p of this.videoPlayers()) p.dispose();
+    for (const a of this.audioList()) a.dispose();
     this.players = [];
+    this.audioPlayers = [];
     for (const s of this.sources.values()) s.reader.close?.();
     this.sources.clear();
   }
+}
+
+/** A track as the audio pipeline sees it: audio lanes as-is, video lanes reduced to clips with attached audio. */
+export function audioView(track: Track): Track {
+  if (track.kind === 'audio') return track;
+  return { ...track, clips: track.clips.filter((c) => c.attachedAudio) };
 }
 
 /** Equal clip ids and timing; transforms and opacity may differ. */

@@ -11,6 +11,7 @@ export interface SourceInfo {
   height: number;
   codec: string;
   nbSamples: number;
+  audio?: { codec: string; sampleRate: number; channels: number; durationUs: number };
   keyframeCount: number;
   moovAtStart: boolean;
   bytesReadForMetadata: number;
@@ -50,6 +51,9 @@ export interface Metrics {
   seeksContinued: number;
   /** Timeline updates applied without re-priming any track. */
   reseeksSkipped: number;
+  /** How far decoded audio runs ahead of the clock, microseconds. */
+  audioLeadUs: number;
+  audioTracks: number;
 }
 
 export type MainToWorker =
@@ -65,7 +69,10 @@ export type MainToWorker =
   | { type: 'thumbnail'; requestId: number; sourceId: string; timeUs: number; height: number }
   | { type: 'export-plan'; requestId: number; timeline: Timeline }
   | { type: 'export'; requestId: number; handle: FileSystemFileHandle; timeline: Timeline }
-  | { type: 'clear-cache' };
+  | { type: 'clear-cache' }
+  /** Audio clock anchor from the main thread: media time at `sentAt` (epoch ms). */
+  | { type: 'audio-clock'; mediaUs: number; sentAt: number }
+  | { type: 'peaks'; sourceId: string };
 
 export type WorkerToMain =
   | { type: 'opened'; info: SourceInfo; keyframePtsUs: Float64Array }
@@ -78,4 +85,8 @@ export type WorkerToMain =
   | { type: 'export-plan'; requestId: number; mode: 'copy' | 'transcode'; warnings: string[]; estimatedBytes: number }
   | { type: 'export-progress'; requestId: number; fraction: number; message: string }
   | { type: 'export-done'; requestId: number; bytes: number; warnings: string[] }
-  | { type: 'export-error'; requestId: number; code: MediaErrorCode; message: string };
+  | { type: 'export-error'; requestId: number; code: MediaErrorCode; message: string }
+  | { type: 'audio-start'; atUs: number }
+  | { type: 'audio-stop' }
+  | { type: 'audio-pcm'; trackIndex: number; clipId: string; timelineUs: number; sampleRate: number; channels: number; data: Float32Array; gain: number }
+  | { type: 'peaks'; sourceId: string; binsPerSecond: number; peaks: Int8Array | null };

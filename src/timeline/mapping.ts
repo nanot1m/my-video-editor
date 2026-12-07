@@ -43,11 +43,11 @@ export function sourceToTimeline(clip: Clip, sourceTimeUs: number): number {
   return clip.timelineStartUs + Math.round((sourceTimeUs - clip.sourceInUs) / clip.playbackRate);
 }
 
-/** Clips visible at t, bottom track first. */
+/** Video clips visible at t, bottom track first. */
 export function activeClipsAt(t: Timeline, timeUs: number): Array<{ trackIndex: number; clip: Clip }> {
   const out: Array<{ trackIndex: number; clip: Clip }> = [];
   t.tracks.forEach((track, trackIndex) => {
-    if (!track.visible) return;
+    if (!track.visible || track.kind !== 'video') return;
     const i = clipIndexAt(track, timeUs);
     if (i >= 0 && timeUs < clipEndUs(track.clips[i]!)) out.push({ trackIndex, clip: track.clips[i]! });
   });

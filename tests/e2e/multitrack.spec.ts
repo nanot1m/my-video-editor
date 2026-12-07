@@ -10,11 +10,11 @@ test('two tracks composite with a picture-in-picture transform and export via re
   await page.evaluate(() => (window as unknown as AppWin).__app.newProject());
   await importFixture(page, 'short-bframes.mp4');
   // Second source goes to the bin only, then onto a new track at 1s.
-  await page.evaluate(() => (window as unknown as AppWin).__app.addTrack());
+  await page.evaluate(() => (window as unknown as AppWin).__app.addTrack('video'));
   await page.setInputFiles('#file-input', join(FIXTURE_DIR, 'short-baseline.mp4'));
   await expect.poll(async () => (await snapshot(page)).sources.every((s) => s.status === 'ready'), { timeout: 30_000 }).toBe(true);
   let s = await snapshot(page);
-  expect(s.tracks).toBe(2);
+  expect(s.trackKinds).toEqual(['video', 'video', 'audio']);
   expect(s.canvas).toEqual({ width: 640, height: 360, fps: 30 });
   // Auto placement put the second clip on the selected (new) track.
   expect(s.clips.filter((c) => c.track === 1).length).toBe(1);
@@ -96,6 +96,7 @@ test('two tracks composite with a picture-in-picture transform and export via re
   // Base clip 0–6 s plus the overlay moved to 1–7 s.
   expect(s.notice).toMatch(/210 frames/);
   expect(s.durationUs).toBe(7_000_000);
+  expect(s.sources[0]!.hasAudio).toBe(true);
   await seekAndSettle(page, 2_000_000);
   expect((await captureFrame(page)).mean).toBeGreaterThan(10);
   expect(errors.filter((e) => !/favicon|manifest/.test(e))).toEqual([]);
@@ -111,7 +112,7 @@ test('clips move across tracks with overlap resolution and ripple delete', async
   await page.keyboard.press('s');
   let s = await snapshot(page);
   expect(s.clips.length).toBe(3);
-  await page.evaluate(() => (window as unknown as AppWin).__app.addTrack());
+  await page.evaluate(() => (window as unknown as AppWin).__app.addTrack('video'));
   await page.evaluate((id) => {
     const app = (window as unknown as AppWin).__app;
     app.beginGesture();
@@ -137,7 +138,7 @@ test('media bin items drag onto a track at the drop position', async ({ page }) 
   await page.goto('/');
   await page.evaluate(() => (window as unknown as AppWin).__app.newProject());
   await importFixture(page, 'short-baseline.mp4');
-  await page.evaluate(() => (window as unknown as AppWin).__app.addTrack());
+  await page.evaluate(() => (window as unknown as AppWin).__app.addTrack('video'));
   const item = page.locator('#bin .bin-item').first();
   await expect(item).toHaveAttribute('draggable', 'true');
   const tl = page.locator('#timeline');

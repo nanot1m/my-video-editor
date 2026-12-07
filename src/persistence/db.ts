@@ -1,5 +1,5 @@
 import { openDB, type DBSchema, type IDBPDatabase } from 'idb';
-import { emptyTimeline, fitTransform, newId, type Clip, type SourceRef, type Timeline } from '../timeline/model';
+import { emptyTimeline, fitTransform, newId, newTrack, type Clip, type SourceRef, type Timeline, type Track } from '../timeline/model';
 
 export interface ProjectRecord {
   id: string;
@@ -89,16 +89,28 @@ export function normalizeTimeline(raw: unknown, sources: SourceRef[]): Timeline 
       sourceOutUs: c.sourceOutUs ?? 0,
       playbackRate: c.playbackRate ?? 1,
       transform: c.transform ?? fitTransform(src?.width ?? canvas.width, src?.height ?? canvas.height, canvas),
+      gain: c.gain ?? 1,
+      ...(c.groupId ? { groupId: c.groupId } : {}),
+      ...(c.attachedAudio !== undefined ? { attachedAudio: c.attachedAudio } : {}),
     };
   };
+  let tracks: Track[];
   if (Array.isArray(r.tracks) && r.tracks.length > 0) {
-    return {
-      canvas,
-      tracks: r.tracks.map((t, i) => ({ id: t.id ?? newId(), name: t.name ?? `V${i + 1}`, visible: t.visible ?? true, clips: (t.clips ?? []).map(fix) })),
-    };
+    tracks = r.tracks.map((t: Partial<Track>, i) => ({
+      id: t.id ?? newId(),
+      name: t.name ?? `V${i + 1}`,
+      kind: t.kind ?? 'video',
+      visible: t.visible ?? true,
+      muted: t.muted ?? false,
+      volume: t.volume ?? 1,
+      clips: (t.clips ?? []).map(fix),
+    }));
+  } else {
+    const clips = Array.isArray(r.clips) ? r.clips.map(fix) : [];
+    tracks = [{ ...base.tracks[0]!, clips }];
   }
-  const clips = Array.isArray(r.clips) ? r.clips.map(fix) : [];
-  return { canvas, tracks: [{ ...base.tracks[0]!, clips }] };
+  if (!tracks.some((t) => t.kind === 'audio')) tracks.push(newTrack('A1', 'audio'));
+  return { canvas, tracks };
 }
 
 export interface PortableProject {

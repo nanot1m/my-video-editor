@@ -3,7 +3,10 @@ import { clipEndUs, emptyTimeline, fitTransform, timelineDurationUs, type Timeli
 import { activeClipsAt, sourceToTimeline, trackTimeToSource } from '../../src/timeline/mapping';
 import {
   addClip,
+  addSourceClips,
   addTrack,
+  attachMissingAudio,
+  detachAudio,
   deleteClip,
   deleteRange,
   moveClip,
@@ -39,10 +42,42 @@ describe('placement', () => {
     expect(starts).toEqual([0, SRC, SRC + 2_000_000]);
   });
 
-  it('caps the track count', () => {
+  it('caps the track count per kind and keeps video lanes before audio lanes', () => {
     let t = emptyTimeline();
-    for (let i = 0; i < 10; i++) t = addTrack(t);
-    expect(t.tracks.length).toBe(4);
+    for (let i = 0; i < 10; i++) t = addTrack(t, 'video');
+    for (let i = 0; i < 10; i++) t = addTrack(t, 'audio');
+    expect(t.tracks.filter((x) => x.kind === 'video').length).toBe(4);
+    expect(t.tracks.filter((x) => x.kind === 'audio').length).toBe(4);
+    expect(t.tracks.map((x) => x.kind)).toEqual(['video', 'video', 'video', 'video', 'audio', 'audio', 'audio', 'audio']);
+  });
+
+  it('keeps audio attached to the video clip by default and detaches it onto an audio lane', () => {
+    const src = { id: 's', name: 'a.mp4', size: 1, lastModified: 1, durationUs: SRC, width: 1920, height: 1080, codec: 'avc1', audio: { codec: 'mp4a.40.2', sampleRate: 48000, channels: 2, durationUs: SRC - 500 } };
+    let t = addSourceClips(emptyTimeline(), 0, src, 1_000_000);
+    const v = t.tracks[0]!.clips[0]!;
+    expect(v.attachedAudio).toBe(true);
+    expect(t.tracks[1]!.clips.length).toBe(0);
+    t = detachAudio(t, v.id, src);
+    expect(t.tracks[0]!.clips[0]!.attachedAudio).toBe(false);
+    const a = t.tracks[1]!.clips[0]!;
+    expect(a.timelineStartUs).toBe(1_000_000);
+    expect(a.sourceOutUs).toBe(SRC - 500);
+    expect(a.groupId).toBeUndefined();
+    expect(detachAudio(t, v.id, src)).toBe(t);
+    const silent = { ...src };
+    delete (silent as { audio?: unknown }).audio;
+    expect(addSourceClips(emptyTimeline(), 0, silent, 0).tracks[0]!.clips[0]!.attachedAudio).toBe(false);
+  });
+
+  it('opens a new audio lane when every existing lane is occupied', () => {
+    const src = { id: 's', name: 'a.mp4', size: 1, lastModified: 1, durationUs: SRC, width: 1920, height: 1080, codec: 'avc1', audio: { codec: 'mp4a.40.2', sampleRate: 48000, channels: 2, durationUs: SRC } };
+    let t = addSourceClips(emptyTimeline(), 0, src, 0);
+    t = addTrack(t, 'video');
+    t = addSourceClips(t, 1, src, 2_000_000);
+    t = detachAudio(t, t.tracks[0]!.clips[0]!.id, src);
+    t = detachAudio(t, t.tracks[1]!.clips[0]!.id, src);
+    expect(t.tracks.map((x) => x.kind)).toEqual(['video', 'video', 'audio', 'audio']);
+    expect(t.tracks[3]!.clips[0]!.timelineStartUs).toBe(2_000_000);
   });
 });
 
@@ -85,6 +120,28 @@ describe('editing', () => {
     expect(a.id).not.toBe(b.id);
     const same = base();
     expect(splitAt(same, 0)).toBe(same);
+  });
+
+  it('edits linked pairs together unless unlinked', () => {
+    let t = addClip(emptyTimeline(), 0, 's', SRC, DIMS, 0, { groupId: 'g' });
+    t = addClip(t, 1, 's', SRC, DIMS, 0, { groupId: 'g' });
+    const v = t.tracks[0]!.clips[0]!.id;
+    t = splitAt(t, 4_000_000, v);
+    expect(t.tracks[0]!.clips.length).toBe(2);
+    expect(t.tracks[1]!.clips.length).toBe(2);
+    expect(t.tracks[1]!.clips[1]!.groupId).toBe(t.tracks[0]!.clips[1]!.groupId);
+    const v2 = t.tracks[0]!.clips[1]!.id;
+    t = moveClip(t, v2, 0, 7_000_000);
+    expect(t.tracks[0]!.clips[1]!.timelineStartUs).toBe(7_000_000);
+    expect(t.tracks[1]!.clips[1]!.timelineStartUs).toBe(7_000_000);
+    t = trimClip(t, v2, 'in', 8_000_000, SRC);
+    expect(t.tracks[1]!.clips[1]!.sourceInUs).toBe(5_000_000);
+    const unlinked = moveClip(t, v2, 0, 9_000_000, false);
+    expect(unlinked.tracks[0]!.clips[1]!.timelineStartUs).toBe(9_000_000);
+    expect(unlinked.tracks[1]!.clips[1]!.timelineStartUs).toBe(8_000_000);
+    t = deleteClip(t, v2);
+    expect(t.tracks[0]!.clips.length).toBe(1);
+    expect(t.tracks[1]!.clips.length).toBe(1);
   });
 
   it('delete leaves a gap; ripple delete closes it', () => {
@@ -162,5 +219,26 @@ describe('History', () => {
     expect(h.redo()).toBe(1);
     h.push(5);
     expect(h.canRedo).toBe(false);
+  });
+});
+
+describe('attachMissingAudio', () => {
+  it('marks video clips from older saves as attached unless a linked audio clip exists', () => {
+    const src = { id: 's', name: 'a.mp4', size: 1, lastModified: 1, durationUs: SRC, width: 1920, height: 1080, codec: 'avc1', audio: { codec: 'mp4a.40.2', sampleRate: 48000, channels: 2, durationUs: SRC } };
+    let t = addClip(emptyTimeline(), 0, 's', SRC, DIMS);
+    t = splitAt(t, 4_000_000);
+    expect(t.tracks[0]!.clips.every((c) => c.attachedAudio === undefined)).toBe(true);
+    const attached = attachMissingAudio(t, src);
+    expect(attached.tracks[0]!.clips.map((c) => c.attachedAudio)).toEqual([true, true]);
+    expect(attachMissingAudio(attached, src)).toBe(attached);
+    let linked = addClip(emptyTimeline(), 0, 's', SRC, DIMS, 0, { groupId: 'g' });
+    linked = addClip(linked, 1, 's', SRC, DIMS, 0, { groupId: 'g' });
+    expect(attachMissingAudio(linked, src).tracks[0]!.clips[0]!.attachedAudio).toBe(false);
+    // Imported while the audio codec was unsupported: attach now that it decodes.
+    const stale = addClip(emptyTimeline(), 0, 's', SRC, DIMS, 0, { attachedAudio: false });
+    expect(attachMissingAudio(stale, src).tracks[0]!.clips[0]!.attachedAudio).toBe(true);
+    // But not when its audio was detached onto a lane.
+    const detached = addClip(stale, 1, 's', SRC, DIMS, 0);
+    expect(attachMissingAudio(detached, src).tracks[0]!.clips[0]!.attachedAudio).toBe(false);
   });
 });

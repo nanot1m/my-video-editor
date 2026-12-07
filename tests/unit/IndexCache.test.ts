@@ -18,6 +18,9 @@ describe('IndexCache serialization', () => {
     expect(Array.from(back.codec.description!)).toEqual(Array.from(parsed.codec.description!));
     for (const i of [0, 1, 50, parsed.nbSamples - 1]) expect(back.index.at(i)).toEqual(parsed.index.at(i));
     expect(back.index.keyframeCount).toBe(parsed.index.keyframeCount);
+    expect(back.audio!.codec).toEqual(parsed.audio!.codec);
+    expect(back.audio!.index.length).toBe(parsed.audio!.index.length);
+    expect(back.audio!.index.at(10)).toEqual(parsed.audio!.index.at(10));
 
     expect(() => deserializeIndex(buf, { ...sig, size: sig.size + 1 })).toThrow(MediaError);
     expect(() => deserializeIndex(buf, { ...sig, lastModified: 999 })).toThrow(MediaError);
