@@ -85,3 +85,43 @@ test('coarse scrubbing is fast and exact seeks refine to the right frame', async
   expect((s.metrics as Record<string, number>).fps).toBeGreaterThanOrEqual(24);
   await page.evaluate(() => (window as unknown as AppWin).__app.togglePlay());
 });
+
+test('re-encode export crosses clip boundaries without stalling', async ({ page }) => {
+  await page.goto('/');
+  await page.evaluate(() => (window as unknown as AppWin).__app.newProject());
+  await importFixture(page, 'short-bframes.mp4');
+  await page.evaluate(() => {
+    const app = (window as unknown as AppWin).__app;
+    app.addTrack('video');
+  });
+  await page.setInputFiles('#file-input', 'fixtures/short-baseline.mp4');
+  await expect.poll(async () => (await snapshot(page)).sources.every((s) => s.status === 'ready'), { timeout: 30_000 }).toBe(true);
+  // Split the base clip at 3 s and end the overlay at 3 s so two tracks change at the same instant.
+  await seekAndSettle(page, 3_000_000);
+  await page.evaluate(() => {
+    const app = (window as unknown as AppWin).__app;
+    const base = app.state.timeline.tracks[0]!.clips[0]!;
+    const over = app.state.timeline.tracks[1]!.clips[0]!;
+    app.selectClip(base.id);
+    app.splitAtPlayhead();
+    app.beginGesture();
+    app.trimPreview(over.id, 'out', 3_000_000);
+    app.setClipTransform(over.id, { x: 0, y: 0, width: 320, height: 180, opacity: 1 });
+  });
+  const s = await snapshot(page);
+  expect(s.clips.filter((c) => c.track === 0).length).toBe(2);
+  const result = await page.evaluate(async () => {
+    const app = (window as unknown as AppWin).__app;
+    const dir = await navigator.storage.getDirectory();
+    const handle = await dir.getFileHandle('boundary.mp4', { create: true });
+    const t0 = performance.now();
+    const r = await Promise.race([
+      app.media.export(handle, app.state.timeline, () => {}),
+      new Promise<'timeout'>((res) => setTimeout(() => res('timeout'), 60_000)),
+    ]);
+    return { r, ms: performance.now() - t0 };
+  });
+  expect(result.r).not.toBe('timeout');
+  expect((result.r as { bytes: number }).bytes).toBeGreaterThan(100_000);
+  console.log(`boundary export ${result.ms.toFixed(0)} ms`);
+});

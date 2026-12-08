@@ -41,7 +41,14 @@ export class TrackPlayer {
   private feed: FeedCursor | null = null;
   private frames: DecodedFrame[] = [];
   private current: DecodedFrame | null = null;
+  /** Resolved and replaced on every wake, so a waiter always holds the promise the next wake resolves. */
   private demand = Promise.withResolvers<void>();
+
+  private wake(): void {
+    const d = this.demand;
+    this.demand = Promise.withResolvers<void>();
+    d.resolve();
+  }
   private primed = Promise.withResolvers<void>();
   private gen = 0;
   private abort = new AbortController();
@@ -118,7 +125,7 @@ export class TrackPlayer {
       }
       const last = this.frames[this.frames.length - 1];
       if ((last && last.timelineUs >= this.primeTargetUs) || this.feedEnded) this.primed.resolve();
-      this.demand.resolve();
+      this.wake();
       return this.primed.promise;
     }
 
@@ -181,7 +188,7 @@ export class TrackPlayer {
     this.frames = [];
     this.feed = null;
     this.feedEnded = false;
-    this.demand.resolve();
+    this.wake();
   }
 
   /** Advances to `now`: returns true if the displayed frame changed. */
@@ -202,7 +209,7 @@ export class TrackPlayer {
       this.current = null;
       changed = true;
     }
-    if (changed) this.demand.resolve();
+    if (changed) this.wake();
     return changed;
   }
 
@@ -230,7 +237,6 @@ export class TrackPlayer {
   /** Resolves once a frame at or past `now` is available or the track has no more frames. */
   async waitForFrame(now: number, gen: number): Promise<void> {
     while (gen === this.gen && this.isStarving(now)) {
-      this.demand = Promise.withResolvers<void>();
       await Promise.race([this.demand.promise, this.primed.promise]);
       if (this.frames.length > 0) return;
       await new Promise((r) => setTimeout(r, 4));
@@ -247,7 +253,6 @@ export class TrackPlayer {
       if (!this.current && head && head.timelineUs > t) return null;
       if (!feedingAhead()) return this.current;
       if (this.feed && t < this.feed.clip.timelineStartUs) return null;
-      this.demand = Promise.withResolvers<void>();
       await Promise.race([this.demand.promise, new Promise((r) => setTimeout(r, 2))]);
     }
     return null;
@@ -262,7 +267,7 @@ export class TrackPlayer {
           this.decoder?.close();
           this.decoder = null;
         },
-        () => this.demand.resolve(),
+        () => this.wake(),
       );
     }
     this.decoder.configure(src.id, decoderConfigFrom(src.parsed.codec));
@@ -319,10 +324,7 @@ export class TrackPlayer {
   }
 
   private async waitForDemand(gen: number): Promise<void> {
-    while (gen === this.gen && !this.hasDemand()) {
-      this.demand = Promise.withResolvers<void>();
-      await this.demand.promise;
-    }
+    while (gen === this.gen && !this.hasDemand()) await this.demand.promise;
   }
 
   private async pump(gen: number): Promise<void> {
@@ -341,7 +343,7 @@ export class TrackPlayer {
             this.feedEnded = true;
             this.feed = null;
             this.primed.resolve();
-            this.demand.resolve();
+            this.wake();
             return;
           }
           continue;
@@ -385,7 +387,7 @@ export class TrackPlayer {
     const timelineUs = sourceToTimeline(feed.clip, pts);
     this.frames.push({ frame, timelineUs, clipEndUs: clipEndUs(feed.clip), clipId: feed.clip.id, clipStartUs: feed.clip.timelineStartUs });
     if (timelineUs >= this.primeTargetUs) this.primed.resolve();
-    this.demand.resolve();
+    this.wake();
   }
 
   dispose(): void {

@@ -37,7 +37,13 @@ export class AudioTrackPlayer {
   private gen = 0;
   private abort = new AbortController();
   private leadUs = 0;
-  private wake = Promise.withResolvers<void>();
+  private wakeP = Promise.withResolvers<void>();
+
+  private wake(): void {
+    const w = this.wakeP;
+    this.wakeP = Promise.withResolvers<void>();
+    w.resolve();
+  }
   private pumping = false;
   feedEnded = true;
   framesDecoded = 0;
@@ -90,7 +96,7 @@ export class AudioTrackPlayer {
   /** Tells the player where the clock is so it can keep its lead bounded. */
   advance(nowUs: number): void {
     this.clockUs = nowUs;
-    this.wake.resolve();
+    this.wake();
   }
 
   cancel(gen: number): void {
@@ -102,7 +108,7 @@ export class AudioTrackPlayer {
     this.feed = null;
     this.feedEnded = false;
     this.leadUs = 0;
-    this.wake.resolve();
+    this.wake();
   }
 
   private startFeed(clipIndex: number, clip: Clip, sourceTimeUs: number): void {
@@ -149,8 +155,7 @@ export class AudioTrackPlayer {
       while (gen === this.gen && this.feed) {
         // Stay at most maxLead ahead of the clock.
         while (gen === this.gen && this.leadUs > this.clockUs + this.maxLeadUs) {
-          this.wake = Promise.withResolvers<void>();
-          await Promise.race([this.wake.promise, new Promise((r) => setTimeout(r, 50))]);
+          await Promise.race([this.wakeP.promise, new Promise((r) => setTimeout(r, 50))]);
         }
         if (gen !== this.gen) return;
         const feed = this.feed;
