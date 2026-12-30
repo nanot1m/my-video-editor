@@ -31,7 +31,7 @@ const WRITE_BATCH_BYTES = 8 * 1024 * 1024;
  * Stream copy applies only when the output is exactly one source's frames, unscaled, at normal speed.
  * Audio tracks may only hold the untouched linked partners of those video clips (unity gain and volume).
  */
-export function copyEligible(timeline: Timeline): { ok: true; clips: Clip[] } | { ok: false; reason: string } {
+export function copyEligible(timeline: Timeline): { ok: true; clips: Clip[]; wantAudio: boolean } | { ok: false; reason: string } {
   const tracks = timeline.tracks.filter((t) => t.kind === 'video' && t.visible && t.clips.length > 0);
   if (tracks.length === 0) return { ok: false, reason: 'Timeline is empty' };
   if (tracks.length > 1) return { ok: false, reason: 'more than one video track has clips' };
@@ -51,11 +51,11 @@ export function copyEligible(timeline: Timeline): { ok: true; clips: Clip[] } | 
   if (clips[0]!.timelineStartUs !== 0) return { ok: false, reason: 'the track does not start at 0' };
   if (clips.some((c) => c.playbackRate !== 1)) return { ok: false, reason: 'a clip has a changed playback rate' };
   if (clips.some((c) => !isFullFrame(c.transform, timeline.canvas))) return { ok: false, reason: 'a clip is repositioned, scaled or transparent' };
-  return { ok: true, clips };
+  return { ok: true, clips, wantAudio: !!attached[0] };
 }
 
 /** Validates a stream-copy export and reports every cut adjustment. Throws MediaError when impossible. */
-export function planCopy(timeline: Timeline, getSource: (id: string) => OpenSource | undefined): { plans: ClipPlan[]; plan: ExportPlan } {
+export function planCopy(timeline: Timeline, getSource: (id: string) => OpenSource | undefined): { plans: ClipPlan[]; plan: ExportPlan; withAudio: boolean } {
   const eligible = copyEligible(timeline);
   if (!eligible.ok) throw new MediaError('export-unsupported', `Stream copy is not possible: ${eligible.reason}`);
   const warnings: string[] = [];
@@ -79,12 +79,12 @@ export function planCopy(timeline: Timeline, getSource: (id: string) => OpenSour
     }
     plans.push(planClip(clip, source, warnings));
   }
-  const wantAudio = eligible.clips.every((c) => c.attachedAudio) && !timeline.tracks.find((t) => t.kind === 'video' && t.clips.length)!.muted;
+  const wantAudio = eligible.wantAudio;
   const audioOk = wantAudio && plans.every((p) => p.source.parsed.audio) && plans.every((p) => sameAudio(plans[0]!.source, p.source));
   if (wantAudio && !audioOk) warnings.push('Audio was not exported (unsupported codec or mixed audio configurations).');
   let estimatedBytes = plans.reduce((a, p) => a + rangeBytes(p.source.parsed.index, p.start, p.end), 0);
   if (audioOk) for (const p of plans) estimatedBytes += audioRange(p).bytes;
-  return { plans, plan: { mode: 'copy', warnings, estimatedBytes } };
+  return { plans, plan: { mode: 'copy', warnings, estimatedBytes }, withAudio: audioOk };
 }
 
 function sameAudio(a: OpenSource, b: OpenSource): boolean {
@@ -128,12 +128,11 @@ export async function exportCopy(
   getSource: (id: string) => OpenSource | undefined,
   progress: (fraction: number, message: string) => void,
 ): Promise<ExportResult> {
-  const { plans, plan } = planCopy(timeline, getSource);
+  const { plans, plan, withAudio } = planCopy(timeline, getSource);
   const first = plans[0]!.source;
   const totalBytes = plan.estimatedBytes;
   const writer = new Mp4Writer(handle);
   writer.addVideoTrack(first.parsed.codec, first.parsed.timescale);
-  const withAudio = plans.every((p) => p.clip.attachedAudio) && plans.every((p) => p.source.parsed.audio) && plans.every((p) => sameAudio(first, p.source));
   // The source's edit list already hides its codec priming; carry that offset over.
   const audioTrack = withAudio ? writer.addAudioTrack(first.parsed.audio!.codec, first.parsed.audio!.timescale, first.parsed.audio!.index.data.ptsShift) : -1;
   await writer.begin();
