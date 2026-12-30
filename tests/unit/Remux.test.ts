@@ -191,3 +191,36 @@ describe('export planning', () => {
     await expect(planExport(t, get)).rejects.toThrow(/VideoEncoder is not available/);
   });
 });
+
+it.skipIf(!hasFixture('short-bframes.mp4'))('muted stream-copy must not export audio (independent control)', async () => {
+  const src = await openSource('short-bframes.mp4');
+  expect(src.parsed.hasAudio).toBe(true);
+  for (const muted of [false, true]) {
+    const t = fullTimeline(src);
+    t.tracks[0]!.muted = muted;
+    const plan = await planExport(t, () => src);
+    expect(plan.mode).toBe('copy');
+    const { handle, bytes } = memoryHandle();
+    await exportTimeline(handle, t, () => src, () => {});
+    const out = bytes();
+    const parsed = await parseMp4(new FileMediaReader(new Blob([out])));
+    expect(parsed.hasAudio).toBe(!muted);
+  }
+});
+
+it.skipIf(!hasFixture('short-bframes.mp4'))('uses the selected visible track mute state, not hidden populated track', async () => {
+  const src = await openSource('short-bframes.mp4');
+  for (const muted of [false, true]) {
+    const t = fullTimeline(src);
+    t.tracks[0]!.muted = muted;
+    const hidden = {...t.tracks[0]!, id: 'hidden', visible: false, muted: !muted};
+    t.tracks.unshift(hidden);
+    const {plan, withAudio} = planCopy(t, () => src);
+    expect(plan.mode).toBe('copy');
+    expect(withAudio).toBe(!muted);
+    const {handle, bytes} = memoryHandle();
+    await exportTimeline(handle, t, () => src, () => {});
+    const parsed = await parseMp4(new FileMediaReader(new Blob([bytes()])));
+    expect(parsed.hasAudio).toBe(!muted);
+  }
+});
